@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WorkBuddy 模型管家</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/fonts/noto-sans-sc.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1.1l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.1-.1l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12.5 5 5L20 6.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2.8 2.8 5.7 6.3.9-4.6 4.4 1.1 6.3L12 17.1 6.4 20.1l1.1-6.3L2.9 9.4l6.3-.9Z"/></symbol>
+    <symbol id="i-test" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8Z"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.2A10.7 10.7 0 0 1 12 5c6.4 0 10 7 10 7a17.8 17.8 0 0 1-3.3 4.2M6.5 6.7C3.7 8.5 2 12 2 12s3.6 7 10 7c1.4 0 2.7-.3 3.9-.8"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.5-2.5Z"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></symbol>
+    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 4a3 3 0 0 0-3 3 3 3 0 0 0-1.5 5.5A3 3 0 0 0 7 18a3 3 0 0 0 5 2V4.5A2.5 2.5 0 0 0 9.5 4Z"/><path d="M14.5 4a3 3 0 0 1 3 3 3 3 0 0 1 1.5 5.5A3 3 0 0 1 17 18a3 3 0 0 1-5 2V4.5A2.5 2.5 0 0 1 14.5 4Z"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0ZM12 18v4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </svg>
+
+  <div class="bg-aurora" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none">
+          <path d="M11 14.5C11 11.5 13.5 9 16.5 9h15C34.5 9 37 11.5 37 14.5v11c0 3-2.5 5.5-5.5 5.5H23l-7.5 6v-6.2C12.6 29.9 11 27.8 11 25.2V14.5Z" fill="currentColor" opacity=".95"/>
+          <path d="M18 17.5h12M18 22.5h8" stroke="#0e3b35" stroke-width="2.4" stroke-linecap="round"/>
+          <circle cx="33" cy="33" r="7" fill="#5eead4" stroke="#0e3b35" stroke-width="2"/>
+          <path d="M33 29.5v3.8M33 36.5h.01" stroke="#0e3b35" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <h1>WorkBuddy 模型管家</h1>
+        <p class="brand-sub">自定义模型配置 · 本机生效中心</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="chip" id="version-chip">WorkBuddy</span>
+      <span class="chip chip-local" title="默认监听 0.0.0.0:8787，局域网内可通过本机 IP 访问"><span class="dot"></span>局域网可访问</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="hero-card" aria-labelledby="hero-title">
+      <div class="hero-main">
+        <div class="eyebrow"><svg class="icon"><use href="#i-spark"></use></svg>让配置生效</div>
+        <h2 id="hero-title">配好模型，一键重启 WorkBuddy</h2>
+        <p class="hero-desc">配置直接写入 WorkBuddy 官方 <code>models.json</code>，保存后重启服务即可自动加载生效。</p>
+
+        <div class="flow" aria-label="使用流程">
+          <div class="flow-step">
+            <span class="flow-num">1</span>
+            <div><strong>填写模型</strong><span>地址 · Key · 模型 ID</span></div>
+          </div>
+          <div class="flow-arrow" aria-hidden="true"></div>
+          <div class="flow-step">
+            <span class="flow-num">2</span>
+            <div><strong>保存并设为默认</strong><span>写入 models.json</span></div>
+          </div>
+          <div class="flow-arrow" aria-hidden="true"></div>
+          <div class="flow-step">
+            <span class="flow-num">3</span>
+            <div><strong>重启生效</strong><span>校验加载日志</span></div>
+          </div>
+        </div>
+
+        <div class="default-banner" id="default-banner">
+          <div class="default-banner-icon"><svg class="icon"><use href="#i-star"></use></svg></div>
+          <div class="default-banner-text">
+            <span class="default-banner-label">当前默认模型</span>
+            <strong id="default-banner-name">加载中…</strong>
+            <code id="default-banner-id"></code>
+          </div>
+        </div>
+        <p class="hero-hint">提示：重启后新建会话默认使用该模型；WorkBuddy 界面中手动选择的模型仍然优先。</p>
+      </div>
+
+      <aside class="service-panel" aria-label="WorkBuddy 服务状态">
+        <div class="service-head">
+          <span class="service-pill" id="service-pill">
+            <span class="pulse"></span><span id="service-pill-text">检查中…</span>
+          </span>
+          <span class="service-unit">workbuddy.service</span>
+        </div>
+        <div class="service-info">
+          <div><span>主进程 PID</span><strong id="service-pid">—</strong></div>
+          <div><span>已运行</span><strong id="service-uptime">—</strong></div>
+          <div><span>服务状态</span><strong id="service-state">—</strong></div>
+        </div>
+        <button type="button" id="restart-btn" class="btn btn-restart">
+          <svg class="icon"><use href="#i-power"></use></svg>
+          <span id="restart-btn-text">重启 WorkBuddy</span>
+        </button>
+        <div id="restart-progress" class="restart-progress hidden" role="status" aria-live="polite"></div>
+      </aside>
+    </section>
+
+    <div class="workspace">
+      <section class="panel models-panel" aria-labelledby="models-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="models-title">自定义模型</h2>
+            <p id="models-count" class="panel-sub">加载中…</p>
+          </div>
+          <button type="button" id="new-model-btn" class="btn btn-primary-soft">
+            <svg class="icon"><use href="#i-plus"></use></svg>新建模型
+          </button>
+        </div>
+
+        <div id="models-load-error" class="result-box error hidden" role="alert"></div>
+        <div id="models-list" class="models-list" aria-live="polite"></div>
+
+        <div class="config-foot">
+          <span class="config-label"><svg class="icon"><use href="#i-shield"></use></svg>配置文件</span>
+          <code id="config-path">~/.workbuddy/models.json</code>
+          <span class="backup-note" id="backup-note"></span>
+        </div>
+      </section>
+
+      <section class="panel editor-panel" id="editor-panel" aria-labelledby="editor-title">
+        <div class="panel-head">
+          <div>
+            <h2 id="editor-title">添加自定义模型</h2>
+            <p id="editor-subtitle" class="panel-sub">填写接口信息，保存后重启 WorkBuddy 生效</p>
+          </div>
+          <button type="button" id="cancel-edit-btn" class="btn btn-ghost hidden">
+            <svg class="icon"><use href="#i-x"></use></svg>取消编辑
+          </button>
+        </div>
+
+        <form id="model-form" novalidate autocomplete="off">
+          <div id="form-error" class="form-error hidden" role="alert"></div>
+
+          <div class="form-section">
+            <div class="section-title"><span class="section-dot"></span>基础信息</div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="f-model-id">模型 ID <span class="req">*</span></label>
+                <input id="f-model-id" name="id" type="text" class="mono" placeholder="例如 deepseek-chat" spellcheck="false" autocapitalize="off">
+                <p class="hint">请求时发送的 <code>model</code> 参数，也是保存的唯一键</p>
+              </div>
+              <div class="field">
+                <label for="f-name">显示名称</label>
+                <input id="f-name" name="name" type="text" placeholder="例如 DeepSeek Chat">
+                <p class="hint">留空时与模型 ID 相同</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="f-url">接口地址 Endpoint <span class="req">*</span></label>
+              <input id="f-url" name="url" type="url" class="mono" placeholder="https://api.openai.com/v1/chat/completions" spellcheck="false" autocapitalize="off">
+              <p class="hint">填写完整的 Chat Completions 地址（通常以 <code>/v1/chat/completions</code> 结尾）；“获取模型列表”会自动推导 <code>/models</code> 地址</p>
+            </div>
+
+            <div class="field">
+              <div class="label-row">
+                <label for="f-api-key">API Key <span class="req" id="api-key-req">*</span></label>
+                <label class="inline-check">
+                  <input type="checkbox" id="f-no-auth">
+                  <span>该接口无需 API Key</span>
+                </label>
+              </div>
+              <div class="input-with-btn">
+                <input id="f-api-key" name="apiKey" type="password" class="mono" placeholder="sk-..." spellcheck="false" autocapitalize="off">
+                <button type="button" id="toggle-key-btn" class="btn btn-outline btn-icon" title="显示或隐藏 API Key" aria-label="显示或隐藏 API Key">
+                  <svg class="icon"><use href="#i-eye"></use></svg>
+                </button>
+              </div>
+              <p class="hint">仅保存在本机 <code>models.json</code>（权限 600），不会上传到任何服务器</p>
+            </div>
+
+            <div class="field fetch-field">
+              <div class="label-row">
+                <label>从接口获取模型列表</label>
+                <span id="fetch-status" class="fetch-status"></span>
+              </div>
+              <div class="fetch-row">
+                <button type="button" id="fetch-models-btn" class="btn btn-outline">
+                  <svg class="icon"><use href="#i-refresh"></use></svg><span id="fetch-btn-text">获取模型列表</span>
+                </button>
+                <div id="fetched-select-wrap" class="select-wrap hidden">
+                  <select id="fetched-models" aria-label="选择获取到的模型"></select>
+                </div>
+              </div>
+              <p class="hint">请求 <code>{接口根地址}/models</code>，选择后自动填入模型 ID</p>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-title"><span class="section-dot"></span>能力设置</div>
+            <div class="cap-grid">
+              <label class="cap-card">
+                <span class="cap-icon"><svg class="icon"><use href="#i-tool"></use></svg></span>
+                <span class="cap-text"><strong>工具调用</strong><small>Function Calling / Tool Use</small></span>
+                <span class="switch"><input type="checkbox" id="f-tool-call" checked><span class="switch-track"></span></span>
+              </label>
+              <label class="cap-card">
+                <span class="cap-icon"><svg class="icon"><use href="#i-image"></use></svg></span>
+                <span class="cap-text"><strong>图片输入</strong><small>支持视觉 / 多模态消息</small></span>
+                <span class="switch"><input type="checkbox" id="f-images"><span class="switch-track"></span></span>
+              </label>
+              <label class="cap-card">
+                <span class="cap-icon"><svg class="icon"><use href="#i-brain"></use></svg></span>
+                <span class="cap-text"><strong>推理 / 思考</strong><small>Deep Thinking / Reasoning</small></span>
+                <span class="switch"><input type="checkbox" id="f-reasoning"><span class="switch-track"></span></span>
+              </label>
+              <label class="cap-card">
+                <span class="cap-icon"><svg class="icon"><use href="#i-plug"></use></svg></span>
+                <span class="cap-text"><strong>自定义协议</strong><small>useCustomProtocol</small></span>
+                <span class="switch"><input type="checkbox" id="f-custom-protocol"><span class="switch-track"></span></span>
+              </label>
+            </div>
+
+            <div id="reasoning-panel" class="reasoning-panel hidden">
+              <div class="reasoning-head"><svg class="icon"><use href="#i-brain"></use></svg>推理能力参数</div>
+              <div class="switch-row">
+                <div><strong>仅推理模式</strong><small>只保留思考模式，不提供非思考选项（onlyReasoning）</small></div>
+                <label class="switch"><input type="checkbox" id="f-only-reasoning"><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-row">
+                <div><strong>允许关闭思考</strong><small>关闭后模型始终处于思考模式（canDisableThinking = false）</small></div>
+                <label class="switch"><input type="checkbox" id="f-can-disable" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="f-default-effort">默认推理强度</label>
+                  <select id="f-default-effort">
+                    <option value="">跟随模型默认</option>
+                    <option value="minimal">极低 · minimal</option>
+                    <option value="low">低 · low</option>
+                    <option value="medium">中 · medium</option>
+                    <option value="high">高 · high</option>
+                    <option value="xhigh">极高 · xhigh</option>
+                    <option value="max">最大 · max</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label>支持的推理强度</label>
+                <div class="chip-toggles" id="effort-chips" role="group" aria-label="支持的推理强度">
+                  <button type="button" class="chip-toggle" data-effort="minimal">极低<em>minimal</em></button>
+                  <button type="button" class="chip-toggle" data-effort="low">低<em>low</em></button>
+                  <button type="button" class="chip-toggle" data-effort="medium">中<em>medium</em></button>
+                  <button type="button" class="chip-toggle" data-effort="high">高<em>high</em></button>
+                  <button type="button" class="chip-toggle" data-effort="xhigh">极高<em>xhigh</em></button>
+                  <button type="button" class="chip-toggle" data-effort="max">最大<em>max</em></button>
+                </div>
+                <p class="hint">可多选，留空则跟随 WorkBuddy 的默认推理档位</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-title"><span class="section-dot"></span>高级设置 <span class="section-optional">可选</span></div>
+            <div class="token-grid">
+              <div class="field">
+                <label for="f-max-input">最大输入 Tokens</label>
+                <div class="input-suffix">
+                  <input id="f-max-input" type="text" inputmode="numeric" class="mono" placeholder="留空使用默认" autocomplete="off">
+                  <span>tokens</span>
+                </div>
+                <div class="preset-chips" data-target="f-max-input">
+                  <button type="button" class="preset-chip" data-value="32768">32K</button>
+                  <button type="button" class="preset-chip" data-value="65536">64K</button>
+                  <button type="button" class="preset-chip" data-value="131072">131K</button>
+                  <button type="button" class="preset-chip" data-value="262144">262K</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="f-max-output">最大输出 Tokens</label>
+                <div class="input-suffix">
+                  <input id="f-max-output" type="text" inputmode="numeric" class="mono" placeholder="留空使用默认" autocomplete="off">
+                  <span>tokens</span>
+                </div>
+                <div class="preset-chips" data-target="f-max-output">
+                  <button type="button" class="preset-chip" data-value="8192">8K</button>
+                  <button type="button" class="preset-chip" data-value="16384">16K</button>
+                  <button type="button" class="preset-chip" data-value="32768">32K</button>
+                  <button type="button" class="preset-chip" data-value="65536">64K</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="default-row">
+              <div>
+                <strong>设为默认模型</strong>
+                <small>保存后清除其他模型的默认标记；重启 WorkBuddy 后新会话生效</small>
+              </div>
+              <label class="switch"><input type="checkbox" id="f-default"><span class="switch-track"></span></label>
+            </div>
+          </div>
+
+          <div id="test-result" class="result-box hidden" role="status"></div>
+
+          <div class="form-actions">
+            <button type="submit" id="save-btn" class="btn btn-primary btn-save">
+              <svg class="icon"><use href="#i-check"></use></svg><span id="save-btn-text">保存模型</span>
+            </button>
+            <button type="button" id="test-btn" class="btn btn-outline">
+              <svg class="icon"><use href="#i-test"></use></svg><span id="test-btn-text">测试当前配置</span>
+            </button>
+            <button type="button" id="reset-form-btn" class="btn btn-ghost btn-icon-text" title="清空表单">
+              <svg class="icon"><use href="#i-refresh"></use></svg>清空
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <section class="panel logs-panel" aria-labelledby="logs-title">
+      <div class="panel-head logs-head">
+        <div>
+          <h2 id="logs-title"><svg class="icon"><use href="#i-terminal"></use></svg>WorkBuddy 加载日志</h2>
+          <p class="panel-sub">筛选与自定义模型加载相关的最近日志 · <code id="log-path">~/.workbuddy/logs/main.log</code></p>
+        </div>
+        <button type="button" id="refresh-logs-btn" class="btn btn-outline btn-sm">
+          <svg class="icon"><use href="#i-refresh"></use></svg><span>刷新</span>
+        </button>
+      </div>
+      <div id="log-list" class="log-terminal" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>WorkBuddy 模型管家 · 配置保存在本机，重启通过 <code>systemctl --user restart workbuddy.service</code> 执行</span>
+  </footer>
+
+  <dialog id="confirm-dialog" class="modal">
+    <div class="modal-inner">
+      <div class="modal-icon" id="confirm-icon"><svg class="icon"><use href="#i-alert"></use></svg></div>
+      <h3 id="confirm-title">确认操作</h3>
+      <div id="confirm-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button type="button" id="confirm-cancel" class="btn btn-outline">取消</button>
+        <button type="button" id="confirm-ok" class="btn btn-primary">确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+[Unit]
+Description=WorkBuddy Custom Model Manager (LAN web UI)
+Documentation=file://%h/workspace/workbuddy-model-manager/README.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/workbuddy-model-manager
+ExecStart=/usr/bin/python3 %h/workspace/workbuddy-model-manager/server.py --host 0.0.0.0 --port 8787
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
