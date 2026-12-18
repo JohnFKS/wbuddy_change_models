@@ -1520,6 +1520,8 @@
       if (statusLabel) metaParts.push(`<span>${esc(statusLabel)}</span>`);
       if (c.spaceName) metaParts.push(`<span title="所属项目：${esc(c.spaceName)}">${icon('folder')}<span class="wb-meta-text">${esc(c.spaceName)}</span></span>`);
       if (c.cwd) metaParts.push(`<span title="${esc(c.cwd)}">${icon('folder')}<span class="wb-path">${esc(shortHomePath(c.cwd))}</span></span>`);
+      const outputCount = Number(c.outputFileCount) || 0;
+      if (outputCount > 0) metaParts.push(`<span title="可随本对话删除的独占产出文件（位于允许工作区内，勾选后删除）">${icon('folder')}<span class="wb-meta-text">独占产出 ${outputCount}</span></span>`);
       if (time) metaParts.push(`<span>${icon('clock')}<span>${esc(time)}</span></span>`);
       return `<article class="wb-item${c.deletable ? '' : ' is-readonly'}" data-conv-id="${esc(c.id)}">
         <div class="wb-item-icon${isLocal ? '' : ' cloud'}">${icon(isLocal ? 'chat' : 'cloud')}</div>
@@ -1582,6 +1584,7 @@
           <div class="wb-item-title-row">
             <span class="wb-item-title" title="${esc(name)}">${esc(name)}</span>
             <span class="wb-tag count">${count} 条对话</span>
+            ${(Number(s.outputFileCount) || 0) > 0 ? `<span class="wb-tag count" title="组内可见对话的独占产出文件预览">产出 ${Number(s.outputFileCount)}</span>` : ''}
             ${s.pinned ? '<span class="wb-tag pin">置顶</span>' : ''}
           </div>
           <div class="wb-item-meta">
@@ -1656,32 +1659,84 @@
     if (err && (err.status === 404 || err.status === 409)) loadWorkbuddy(true);
   }
 
+  function wbOutputFilesDetails(files, truncated) {
+    const list = Array.isArray(files) ? files : [];
+    if (!list.length) return '';
+    const items = list.map((p) => `<li><code title="${esc(p)}">${esc(shortHomePath(p))}</code></li>`).join('');
+    return `<details class="wb-confirm-files">
+      <summary>查看将删除的产出文件（${list.length}${truncated ? '+' : ''} 个）</summary>
+      <ul>${items}</ul>
+      ${truncated ? '<small>仅预览前 30 个文件，实际按服务端计算的可安全删除清单执行。</small>' : ''}
+    </details>`;
+  }
+
+  function wbCleanupToastDetail(deleted) {
+    const c = (deleted && deleted.cleanup) || {};
+    const parts = [];
+    if (c.filesRemoved) parts.push(`清理本地文件/目录 ${c.filesRemoved} 项`);
+    if (c.outputFilesRemoved) parts.push(`其中产出文件 ${c.outputFilesRemoved} 个`);
+    if (c.prunedProjectDirs) parts.push(`清理空记录目录 ${c.prunedProjectDirs} 个`);
+    const errCount = Array.isArray(c.errors) ? c.errors.length : 0;
+    if (errCount) parts.push(`${errCount} 项清理失败`);
+    return parts.join('，');
+  }
+
+  function reportWbCleanupErrors(deleted, prefix) {
+    const errors = (deleted && deleted.cleanup && deleted.cleanup.errors) || [];
+    if (!Array.isArray(errors) || !errors.length) return;
+    const first = errors[0];
+    const msg = first && first.error ? `${first.path || ''}：${first.error}` : '请检查服务日志与目录权限';
+    setWbNotice('warn', `${prefix}，但有 ${errors.length} 项磁盘清理未完成：${msg}`);
+  }
+
   function openWbDeleteConvConfirm(conv) {
     const title = conv.title || '未命名对话';
+    const outputCount = Number(conv.outputFileCount) || 0;
+    const outputCheck = outputCount > 0 ? `
+      <label class="wb-confirm-check" for="wb-delete-outputs">
+        <input type="checkbox" id="wb-delete-outputs">
+        <span>
+          <strong>同时删除该对话的产出文件（${outputCount} 个）</strong>
+          <small>默认不勾选，仅清理本对话专属记录。勾选后还会删除 artifact-index 中<strong>仅被本对话引用</strong>、位于允许工作区内且不在隐藏目录中的普通文件；共享文件、隐藏目录/文件（如 <code>.workbuddy</code>）、符号链接及工作区外文件始终保留。产出文件删除后不可恢复。</small>
+        </span>
+      </label>
+      ${wbOutputFilesDetails(conv.outputFiles, conv.outputFilesTruncated)}` : `
+      <p class="wb-confirm-note">未在 artifact-index 找到仅属于本对话、位于允许工作区内且可安全删除的独占产出文件；本次只清理对话专属记录。</p>`;
     openConfirm({
       title: '删除这个对话？',
       tone: 'danger',
       danger: true,
       iconName: 'trash',
-      confirmLabel: '删除对话',
+      confirmLabel: '删除对话并清理文件',
+      wide: true,
       body: `<p>将从 WorkBuddy 的本地对话列表中删除 <strong>「${esc(title)}」</strong>（<code>${esc(conv.id)}</code>）。</p>
         <ul>
-          <li>与 WorkBuddy 自带的“删除对话”一致，只做<strong>软删除</strong>（标记为已删除并从列表隐藏）。</li>
-          <li>删除前会自动备份数据库；<strong>不会删除</strong>磁盘上的聊天记录文件（<code>~/.workbuddy/projects/</code>）。</li>
+          <li>对本地数据库中的对话做<strong>软删除</strong>（标记为已删除并从列表隐藏），同时<strong>同步清理磁盘上的对应文件</strong>：聊天记录 <code>projects/&lt;slug&gt;/&lt;id&gt;.jsonl</code>、会话目录、artifact-index / changes-index / changes-detail / plans、任务与文件历史、会话工作区状态及空间对话历史，并清理变空的记录目录。</li>
+          <li>删除前会自动备份数据库；任一磁盘清理或数据库写入失败都会取消本次删除并尽量恢复文件。</li>
           <li>若 WorkBuddy 界面没有立即更新，请重启 WorkBuddy 或刷新界面。</li>
-        </ul>`,
+        </ul>
+        ${outputCheck}`,
       onConfirm: async () => {
+        const outChk = $('wb-delete-outputs');
+        const deleteOutputFiles = !!(outChk && outChk.checked);
         state.wbBusy = { kind: 'conv', id: conv.id };
         renderWb();
         try {
           const data = await request('/api/workbuddy/conversations/delete', {
             method: 'POST',
-            body: { id: conv.id },
+            body: { id: conv.id, deleteOutputFiles },
           });
           state.wbBusy = null;
           applyWbState(data);
+          const d = data.deleted || {};
+          const parts = [];
+          const cleanupDetail = wbCleanupToastDetail(d);
+          if (cleanupDetail) parts.push(cleanupDetail);
           const backupName = data.backup && data.backup.name;
-          toast(`已删除对话「${title}」${backupName ? `，数据库已备份为 ${backupName}` : ''}`, 'success');
+          if (backupName) parts.push(`数据库已备份为 ${backupName}`);
+          const hasErrors = !!(d.cleanup && Array.isArray(d.cleanup.errors) && d.cleanup.errors.length);
+          toast(`已删除对话「${title}」${parts.length ? '，' + parts.join('，') : ''}`, hasErrors ? 'info' : 'success');
+          reportWbCleanupErrors(d, `对话「${title}」已从数据库删除`);
         } catch (err) {
           state.wbBusy = null;
           renderWb();
@@ -1697,12 +1752,35 @@
     const name = space.name || '未命名项目';
     const count = Number(space.conversationCount) || 0;
     const folder = space.folderPath || '';
-    const checkHtml = count > 0 ? `
+    const folderCanDelete = !!space.folderDeletable;
+    const folderReason = space.folderDeleteReason || '项目文件夹不可安全删除';
+    const outputCount = Number(space.outputFileCount) || 0;
+    const convCheckHtml = count > 0 ? `
       <label class="wb-confirm-check" for="wb-delete-convs">
         <input type="checkbox" id="wb-delete-convs">
         <span>
           <strong>同时删除该分组下的所有对话（${count} 条）</strong>
-          <small>默认不勾选：只移除分组，这 ${count} 条对话会保留在“全部任务”中。勾选后将对这 ${count} 条对话做软删除（仍不删除磁盘上的聊天记录文件）；如有对话正在运行，请先在 WorkBuddy 中停止。</small>
+          <small>默认不勾选：只移除分组，这 ${count} 条对话会保留在“全部任务”中并解除绑定。勾选后将对这 ${count} 条本地对话做软删除，并同步清理它们各自的聊天记录、计划、任务、文件历史等磁盘文件；如其中有对话正在运行，会中止本次删除并提示先停止。</small>
+        </span>
+      </label>` : '';
+    const outputCheckHtml = count > 0 ? (outputCount > 0 ? `
+      <label class="wb-confirm-check is-disabled" for="wb-delete-space-outputs">
+        <input type="checkbox" id="wb-delete-space-outputs" disabled>
+        <span>
+          <strong>同时删除这些对话的产出文件（${outputCount} 个）</strong>
+          <small>需先勾选“同时删除该分组下的所有对话”。只删除组内对话独占、位于允许工作区内且不在隐藏目录中的普通文件；共享文件、隐藏目录/文件（如 <code>.workbuddy</code>）、符号链接及工作区外文件始终保留。若同时删除项目文件夹，文件夹内的产出会随文件夹一并删除。</small>
+        </span>
+      </label>
+      ${wbOutputFilesDetails(space.outputFiles, space.outputFilesTruncated)}` : `
+      <p class="wb-confirm-note">未在该分组对话的 artifact-index 找到可安全删除的独占产出文件。</p>`) : '';
+    const folderCheckHtml = folder ? `
+      <label class="wb-confirm-check${folderCanDelete ? '' : ' is-disabled'}" for="wb-delete-folder">
+        <input type="checkbox" id="wb-delete-folder"${folderCanDelete ? ' checked' : ' disabled'}>
+        <span>
+          <strong>同时删除磁盘上的项目文件夹</strong>
+          <small>${folderCanDelete
+            ? `将永久删除 <code>${esc(shortHomePath(folder))}</code> 及其中全部文件（包括源码、数据、配置与产出）。若项目下有对话正在运行，会保留文件夹。`
+            : `已跳过：${esc(folderReason)}`}</small>
         </span>
       </label>` : '';
     openConfirm({
@@ -1710,35 +1788,55 @@
       tone: 'danger',
       danger: true,
       iconName: 'trash',
-      confirmLabel: '移除项目',
+      confirmLabel: '移除项目并清理文件',
+      wide: true,
       body: `<p>将从 WorkBuddy 中移除项目 / 分组 <strong>「${esc(name)}」</strong>（<code>${esc(space.id)}</code>）。</p>
         ${folder ? `<p style="margin-top:6px">项目目录：<code>${esc(shortHomePath(folder))}</code></p>` : ''}
         <ul>
-          <li>与 WorkBuddy 自带的“移除分组”一致，只做<strong>软删除</strong>；<strong>不会删除</strong>磁盘上的项目文件夹。</li>
-          <li>删除前会自动备份数据库；若 WorkBuddy 界面没有立即更新，请重启 WorkBuddy 或刷新界面。</li>
+          <li>对项目/分组记录做<strong>软删除</strong>，并清理 <code>space-history/spaces/&lt;id&gt;.json</code>。</li>
+          <li>磁盘上的项目文件夹仅在勾选下方选项且通过安全校验时删除；涉及运行中对话、符号链接、工作区外或其他活跃项目目录重叠时会保留。</li>
+          <li>删除前会自动备份数据库；任一磁盘清理或数据库写入失败都会取消本次删除并尽量恢复文件。</li>
+          <li>若 WorkBuddy 界面没有立即更新，请重启 WorkBuddy 或刷新界面。</li>
         </ul>
-        ${checkHtml}`,
+        ${convCheckHtml}${outputCheckHtml}${folderCheckHtml}`,
       onConfirm: async () => {
         const chk = $('wb-delete-convs');
         const deleteConversations = !!(chk && chk.checked);
+        const outChk = $('wb-delete-space-outputs');
+        const deleteOutputFiles = deleteConversations && !!(outChk && outChk.checked);
+        const folderChk = $('wb-delete-folder');
+        const deleteProjectFolder = !!(folderChk && folderChk.checked);
         state.wbBusy = { kind: 'space', id: space.id };
         renderWb();
         try {
           const data = await request('/api/workbuddy/spaces/delete', {
             method: 'POST',
-            body: { id: space.id, deleteConversations },
+            body: { id: space.id, deleteConversations, deleteOutputFiles, deleteProjectFolder },
           });
           state.wbBusy = null;
           applyWbState(data);
           const d = data.deleted || {};
-          let detail = '';
+          const parts = [];
           if (d.deleteConversations) {
-            detail = `，同时删除 ${d.deletedConversationCount || 0} 条对话`;
+            parts.push(`同时删除 ${d.deletedConversationCount || 0} 条对话`);
           } else if (d.unboundConversationCount) {
-            detail = `，保留并解绑 ${d.unboundConversationCount} 条对话`;
+            parts.push(`保留并解绑 ${d.unboundConversationCount} 条对话`);
           }
+          if (d.folderDeleted) {
+            parts.push(`已删除项目文件夹 ${shortHomePath(d.folderPath || '')}`);
+          } else if (d.folderPath) {
+            const reason = d.folderDeleteReason && d.folderDeleteReason !== '未勾选删除项目文件夹'
+              ? `（${d.folderDeleteReason}）` : '';
+            parts.push(`保留项目文件夹${reason}`);
+          }
+          const cleanupDetail = wbCleanupToastDetail(d);
+          if (cleanupDetail) parts.push(cleanupDetail);
           const backupName = data.backup && data.backup.name;
-          toast(`已移除项目「${name}」${detail}${backupName ? `，数据库已备份为 ${backupName}` : ''}`, 'success');
+          if (backupName) parts.push(`数据库已备份为 ${backupName}`);
+          const cleanupErrors = (d.cleanup && Array.isArray(d.cleanup.errors) && d.cleanup.errors.length) || 0;
+          const folderFailed = !!d.folderPath && !d.folderDeleted && !folderCanDelete && deleteProjectFolder;
+          toast(`已移除项目「${name}」${parts.length ? '，' + parts.join('，') : ''}`, cleanupErrors || folderFailed ? 'info' : 'success');
+          reportWbCleanupErrors(d, `项目「${name}」已从数据库移除`);
         } catch (err) {
           state.wbBusy = null;
           renderWb();
@@ -1748,6 +1846,19 @@
         }
       },
     });
+    const convChk = $('wb-delete-convs');
+    const outChk = $('wb-delete-space-outputs');
+    if (convChk && outChk) {
+      const syncOutputs = () => {
+        const enabled = convChk.checked;
+        outChk.disabled = !enabled;
+        if (!enabled) outChk.checked = false;
+        const label = outChk.closest('.wb-confirm-check');
+        if (label) label.classList.toggle('is-disabled', !enabled);
+      };
+      convChk.addEventListener('change', syncOutputs);
+      syncOutputs();
+    }
   }
 
   // ------------------------------------------------------------------ //
@@ -1756,6 +1867,7 @@
 
   function openConfirm(opts) {
     const dialog = $('confirm-dialog');
+    dialog.classList.toggle('modal-wide', !!opts.wide);
     $('confirm-title').textContent = opts.title || '确认操作';
     $('confirm-body').innerHTML = opts.body || '';
     $('confirm-ok').textContent = opts.confirmLabel || '确认';

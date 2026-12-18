@@ -1,11 +1,11 @@
 # WorkBuddy 模型管家
 
-本机 WorkBuddy 自定义模型配置网页：填写大模型地址与 API Key、动态获取模型列表、选择模型、搜索模型、复制/粘贴模型配置、保存/删除/测试模型、设置默认模型，查看并删除 WorkBuddy 本地对话与项目（分组，删除前自动备份数据库），并可一键重启 `workbuddy.service` 让配置生效。
+本机 WorkBuddy 自定义模型配置网页：填写大模型地址与 API Key、动态获取模型列表、选择模型、搜索模型、复制/粘贴模型配置、保存/删除/测试模型、设置默认模型，查看并删除 WorkBuddy 本地对话与项目（分组，同步清理本地磁盘文件与可选产出文件，删除前自动备份数据库），并可一键重启 `workbuddy.service` 让配置生效。
 
 - 本机访问：<http://127.0.0.1:8787>
 - 局域网访问：`http://<本机局域网 IP>:8787`（默认监听 `0.0.0.0:8787`，本机 IP 可用 `hostname -I` 查看）
 - 直接读写 WorkBuddy 官方配置：`~/.workbuddy/models.json`（原子写入，自动备份为 `models.json.bak`，文件权限 600）
-- 管理 WorkBuddy 本地数据库：`~/.workbuddy/workbuddy.db` 中的对话与项目（软删除，自动备份到 `~/.workbuddy/db-backups/`，文件权限 600）
+- 管理 WorkBuddy 本地数据库：`~/.workbuddy/workbuddy.db` 中的对话与项目（数据库软删除并同步清理本地磁盘文件；删除前自动备份到 `~/.workbuddy/db-backups/`，文件权限 600）
 - 重启通过用户级 systemd 执行：`systemctl --user restart workbuddy.service`，重启后自动校验 `~/.workbuddy/logs/main.log` 中的 `Loaded custom models config from user` 加载记录
 
 ## 模型列表搜索
@@ -36,17 +36,28 @@
 
 ## WorkBuddy 对话与项目管理
 
-页面中部的“WorkBuddy 对话与项目”面板直接读取 `~/.workbuddy/workbuddy.db`（SQLite），无需关闭 WorkBuddy 即可管理：
+页面中部的“WorkBuddy 对话与项目”面板直接读取 `~/.workbuddy/workbuddy.db`（SQLite），无需关闭 WorkBuddy 即可管理（删除会同步清理本地磁盘文件，见下方安全边界）：
 
 - **对话（最近任务）**：列出本地可见对话以及云端对话，支持按标题、ID、项目名或目录多关键词搜索。
-  - 本地对话可点击“删除”，语义与 WorkBuddy 自带的“删除对话”一致：**软删除**（写入正的 `deleted_at`、`updated_at` 并把 `unread` 清零），对话从 WorkBuddy 列表中隐藏。
+  - 本地对话可点击“删除”：先在事务中**软删除**数据库记录（写入正的 `deleted_at`、`updated_at` 并把 `unread` 清零，同时清理 `session_usage` 与 `session_turn_interruptions` 记录），并同步清理该对话在磁盘上的专属文件：
+    - 聊天记录与附加记录：`projects/<slug>/<id>.jsonl`、`projects/<slug>/<id>/`、`<id>.meta.json`、`<id>.quickask`、`<id>.file-rollback.ndjson`；
+    - 会话索引与数据：`artifact-index/<id>.json`、`changes-index/<encodeURIComponent(id)>.json`、`changes-detail/<encodeURIComponent(id)>/`、`plans/<id>/`、`tasks/<id>/`、`file-history/<id>/`、`workspace/sessions/<id>/`、`space-history/conversations/<id>.json`、`todos/<id>.json`（存在时）；
+    - 清理后若 `projects/<slug>/` 中仅剩 `.DS_Store` 或为空，也会移除这个空记录目录（不会删除其他对话的记录）。
+  - **产出文件（可选）**：确认弹窗会显示可从 `artifact-index` 识别的独占产出文件预览；勾选“同时删除该对话的产出文件”（默认不勾选）后，还会删除仅被该对话引用、位于该对话 `cwd` 或工作区根目录（默认 `~/WorkBuddy`）内、不是隐藏目录/文件、且为普通文件的 `file://` 产出文件。以下情况始终保留：被其他对话（含历史/已删除对话）的 artifact-index 引用的共享文件、位于隐藏目录/文件（如 `.workbuddy`、`.git`）中的文件、符号链接、位于 WorkBuddy 配置目录内或允许工作区外的文件，以及 `mcp-app://` 等非本地文件 URI。**该选项会永久删除真实文件，请先查看预览并确认。**
   - **云端对话**由云端保存，在本工具中仅只读展示（标记“云端只读”），不能通过本工具删除；正在运行中的本地对话同样显示“运行中只读”，需先在 WorkBuddy 中停止后再删除。
-  - 不会删除 `~/.workbuddy/projects/` 下的聊天记录文件。
-- **项目（分组 / 空间）**：列出本地活跃项目及其已绑定对话数量、对应磁盘目录，支持按名称、ID 或目录搜索。
-  - 点击“删除”默认**只移除分组**（软删除 `spaces` 记录）：项目下的对话会保留并解除绑定（`space_id` 置空），仍可在“全部任务”中查看。
-  - 确认弹窗中可勾选“同时删除该分组下的所有对话”（默认不勾选）：勾选后会对该分组下所有本地可见对话一并做软删除；若其中有对话正在运行，会提示先在 WorkBuddy 中停止。
-  - **不会删除磁盘上的项目文件夹**（例如 `~/WorkBuddy/<项目名>`），也不会修改 `workspaces` 表。
-- **自动备份**：每次删除前都会用 SQLite 在线备份 API 生成一份一致性快照，保存到 `~/.workbuddy/db-backups/workbuddy-db-<时间戳>.db`（目录权限 700、文件权限 600），自动保留最近 10 份；备份失败会取消本次删除。
+- **项目（分组 / 空间）**：列出本地活跃项目及其已绑定对话数量、对应磁盘目录与独占产出文件预览，支持按名称、ID 或目录搜索。
+  - 点击“删除”默认**只移除分组**（软删除 `spaces` 记录并清理 `space-history/spaces/<id>.json`）：项目下的对话会保留并解除绑定（`space_id` 置空），仍可在“全部任务”中查看。
+  - 确认弹窗中可勾选“同时删除该分组下的所有对话”（默认不勾选）：勾选后会对该分组下所有本地可见对话一并做软删除并同步清理每一条对话的专属磁盘文件；若其中有对话正在运行，会返回 409 并提示先在 WorkBuddy 中停止，不会删除任何数据。
+  - 勾选删除对话后，还可勾选“同时删除这些对话的产出文件”（默认不勾选）：规则与对话删除相同，但“共享”按整组所选对话判断（仅被本组其他所选对话引用仍视为组内独占）；已包含在待删除项目文件夹内的产出不会重复计数。
+  - **项目文件夹**：确认弹窗对通过安全校验的项目目录默认勾选“同时删除磁盘上的项目文件夹”（可取消勾选）；删除会递归永久移除 `create_folder_path`（或 `primary_folder_path`）指向的整个目录（含源码、数据、配置与产出）。以下情况会保留文件夹并返回原因：目录不存在、未设置、不是绝对路径、是符号链接/非目录/挂载点、不在 `WORKBUDDY_WORKSPACE_ROOT` 内、与用户主目录/配置目录/数据库/备份目录/服务目录重叠、与其他活跃项目目录重叠或互为父子目录、项目下有运行中对话、用户取消勾选。不会修改 `workspaces` 表。
+  - 云端项目/对话只读：云端项目返回 400，云端对话返回 400。
+- **删除顺序、失败处理与权限**：
+  1. 校验记录状态与安全边界（云端只读、运行中阻止、路径与字段类型校验）。
+  2. 生成删除前数据库备份；**备份失败直接取消删除，不动数据库和磁盘文件**。
+  3. 计算要清理的文件/目录清单，先在各自父目录下用同文件系统的私有暂存目录（`.wbmm-delete-<随机>`, 权限 700）原子重命名暂存；**暂存失败会回滚已暂存文件并取消删除**。
+  4. 在 SQLite `BEGIN IMMEDIATE` 事务中更新数据库（项目删除时同步处理对话/解绑），提交成功后才彻底删除暂存文件；**数据库写入失败会回滚事务并恢复所有已暂存文件**。
+  5. 提交后若极少数文件彻底删除失败，数据库删除已生效，响应 `deleted.cleanup.errors` 与服务日志会列出失败项（此时不会回滚数据库）；文件暂存与回滚依赖同目录可写权限。
+- **自动备份**：每次删除前都会用 SQLite 在线备份 API 生成一份一致性快照，保存到 `~/.workbuddy/db-backups/workbuddy-db-<时间戳>.db`（目录权限 700、文件权限 600），自动保留最近 10 份；备份失败会取消本次删除。备份只包含数据库，不包含被删除的聊天记录/产出文件/项目文件夹。
 - **界面刷新**：删除后本页面会立即刷新；WorkBuddy 客户端如果正在运行且界面没有同步变化，重启 WorkBuddy 或刷新其界面即可看到结果（本工具不会自动重启 WorkBuddy，以免打断正在运行的任务）。
 
 ### 从备份恢复数据库
@@ -67,7 +78,7 @@ chmod 600 ~/.workbuddy/workbuddy.db
 systemctl --user start workbuddy.service
 ```
 
-> 恢复会覆盖备份时间点之后的全部本地对话/项目变更，请确认选定的是正确的时间点；恢复期间不要在网页上执行删除操作，操作前建议再复制一份 `workbuddy.db` 留底。也可以直接用 `ls -lt ~/.workbuddy/db-backups/` 查看可用备份。
+> 恢复会覆盖备份时间点之后的全部本地对话/项目变更，请确认选定的是正确的时间点；恢复期间不要在网页上执行删除操作，操作前建议再复制一份 `workbuddy.db` 留底。也可以直接用 `ls -lt ~/.workbuddy/db-backups/` 查看可用备份。**数据库备份不包含已清理的聊天记录、产出文件或项目文件夹，恢复数据库不会恢复这些磁盘文件。**
 
 ## 局域网访问
 
@@ -79,7 +90,7 @@ systemctl --user start workbuddy.service
    - firewalld：`sudo firewall-cmd --permanent --add-port=8787/tcp && sudo firewall-cmd --reload`
 3. 如果只需本机访问，把 `workbuddy-model-manager.service` 中的 `--host 0.0.0.0` 改为 `--host 127.0.0.1`，然后 `systemctl --user daemon-reload && systemctl --user restart workbuddy-model-manager.service`。
 
-> **安全提示**：本服务没有登录鉴权，面向可信局域网提供便利管理。能访问该端口的设备都可以修改或删除模型配置、查看并删除 WorkBuddy 本地对话与项目（分组）、触发 WorkBuddy 重启，并且 `/api/state` 会返回 `models.json` 中保存的 API Key 原文（页面中脱敏显示，但接口响应包含原文）。请仅在可信局域网内使用，不要把 8787 端口映射到公网；在公共 Wi-Fi 下建议改回仅监听 `127.0.0.1` 或用防火墙限制来源 IP。服务端已对 `POST` 请求校验 `Content-Type: application/json` 与同源 `Origin`，用于降低跨站请求伪造风险，但这不是登录鉴权，不能替代网络隔离。
+> **安全提示**：本服务没有登录鉴权，面向可信局域网提供便利管理。能访问该端口的设备都可以修改或删除模型配置、查看并删除 WorkBuddy 本地对话与项目（分组，包括永久删除对应聊天记录、可选产出文件与项目文件夹）、触发 WorkBuddy 重启，并且 `/api/state` 会返回 `models.json` 中保存的 API Key 原文（页面中脱敏显示，但接口响应包含原文）。请仅在可信局域网内使用，不要把 8787 端口映射到公网；在公共 Wi-Fi 下建议改回仅监听 `127.0.0.1` 或用防火墙限制来源 IP。服务端已对 `POST` 请求校验 `Content-Type: application/json` 与同源 `Origin`，用于降低跨站请求伪造风险，但这不是登录鉴权，不能替代网络隔离。
 
 ## 目录
 
@@ -180,8 +191,8 @@ systemctl --user status workbuddy.service --no-pager
 | POST | `/api/service/restart` | 重启 `workbuddy.service` 并等待、校验配置加载日志 |
 | GET | `/api/logs?limit=40` | 最近与自定义模型加载相关的 `main.log` 日志 |
 | GET | `/api/workbuddy` | WorkBuddy 本地对话、项目（分组）列表与备份信息（云端对话只读展示） |
-| POST | `/api/workbuddy/conversations/delete` | 软删除本地对话 `{id}`，删除前自动备份数据库 |
-| POST | `/api/workbuddy/spaces/delete` | 移除本地项目/分组 `{id, deleteConversations}`；`deleteConversations` 默认 `false`（仅解绑对话），为 `true` 时同时软删除该分组下本地对话 |
+| POST | `/api/workbuddy/conversations/delete` | 删除本地对话 `{id, deleteOutputFiles}`：软删除记录并清理专属磁盘文件；`deleteOutputFiles` 默认 `false`，为 `true` 时同时删除可安全识别的独占产出文件；删除前自动备份数据库 |
+| POST | `/api/workbuddy/spaces/delete` | 移除本地项目/分组 `{id, deleteConversations, deleteOutputFiles, deleteProjectFolder}`：`deleteConversations` 默认 `false`（仅解绑对话），为 `true` 时同时软删除并清理该分组下本地对话；`deleteOutputFiles` 默认 `false`（仅 `deleteConversations=true` 时允许）；`deleteProjectFolder` 默认 `true`（通过安全校验时删除项目文件夹） |
 
 ## models.json 字段
 
@@ -206,4 +217,5 @@ systemctl --user status workbuddy.service --no-pager
 - `WORKBUDDY_MODELS_FILE`：直接指定 `models.json` 路径
 - `WORKBUDDY_DB_FILE`：覆盖对话/项目数据库路径（默认 `~/.workbuddy/workbuddy.db`；可指向临时副本用于测试）
 - `WORKBUDDY_DB_BACKUP_DIR`：覆盖删除前自动备份目录（默认 `~/.workbuddy/db-backups`）
+- `WORKBUDDY_WORKSPACE_ROOT`：允许清理的项目文件夹与产出文件工作区根目录（默认 `~/WorkBuddy`；测试时可指向临时目录，避免触碰真实项目文件）
 - `WBMM_HOST` / `WBMM_PORT`：后端监听地址与端口（默认 `0.0.0.0:8787`；仅本机使用可设为 `WBMM_HOST=127.0.0.1`）

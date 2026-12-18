@@ -1318,6 +1318,33 @@ select {
 .wb-confirm-check.is-disabled { opacity: 0.65; cursor: not-allowed; }
 .wb-confirm-check.is-disabled input { cursor: not-allowed; }
 .wb-confirm-check:has(input:checked) { border-color: var(--red-line); background: #fff7f7; }
+.wb-confirm-check small code { overflow-wrap: anywhere; }
+.wb-confirm-check:has(input:disabled) { opacity: 0.65; cursor: not-allowed; }
+.wb-confirm-check:has(input:disabled) input { cursor: not-allowed; }
+.wb-confirm-note {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line-strong);
+  background: var(--surface-soft);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.wb-confirm-files {
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.wb-confirm-files summary { cursor: pointer; color: var(--ink-2); font-weight: 650; }
+.wb-confirm-files ul { margin: 6px 0 4px; padding-left: 18px; max-height: 150px; overflow: auto; }
+.wb-confirm-files li { margin: 2px 0; }
+.wb-confirm-files code { font-size: 10.5px; overflow-wrap: anywhere; word-break: break-all; }
+.wb-confirm-files small { display: block; color: var(--muted); line-height: 1.45; }
 
 .logs-panel { margin-top: 22px; }
 .logs-head { margin-bottom: 12px; }
@@ -1358,7 +1385,7 @@ select {
    弹窗 / Toast
    -------------------------------------------------------------------------- */
 
-.modal-wide { width: min(600px, calc(100vw - 32px)); }
+.modal.modal-wide { width: min(600px, calc(100vw - 32px)); }
 .modal-wide .modal-inner { padding-bottom: 16px; }
 .modal-wide .modal-actions { flex-wrap: wrap; }
 .json-textarea {

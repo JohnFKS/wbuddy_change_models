@@ -6,7 +6,7 @@
 - 代理请求 OpenAI 兼容接口的 /models 获取模型列表
 - 测试模型连通性
 - 设置默认模型（isDefault）
-- 查看 / 删除 WorkBuddy 本地对话与项目（分组），删除前自动备份数据库
+- 查看 / 删除 WorkBuddy 本地对话与项目（分组），同步清理本地磁盘文件，删除前自动备份数据库
 - 查询 / 重启用户级 systemd 服务 workbuddy.service，并校验模型配置加载日志
 """
 
@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat as stat_mod
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -76,6 +78,9 @@ DB_BACKUP_DIR = Path(
 ).expanduser()
 DB_LOCK = threading.RLock()
 MAX_DB_BACKUPS = 10
+WORKSPACE_ROOT = Path(
+    os.environ.get("WORKBUDDY_WORKSPACE_ROOT", str(HOME / "WorkBuddy"))
+).expanduser()
 RUNNING_STATUSES = {
     "pending", "waiting_permission", "waiting_question", "paused",
     "working", "streaming", "planning", "running", "queued",
@@ -1042,6 +1047,615 @@ def _validate_wb_id(value, label: str) -> str:
     return cleaned
 
 
+# --------------------------------------------------------------------------- #
+# 本地磁盘文件清理（对话记录、附加索引、产出文件与项目目录）
+# --------------------------------------------------------------------------- #
+
+SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+URI_COMPONENT_SAFE = "-_.!~*'()"
+MAX_ARTIFACT_INDEX_BYTES = 16 * 1024 * 1024
+RUNNING_STATUSES_ORDERED = tuple(sorted(RUNNING_STATUSES))
+
+
+def _is_safe_session_id(value: str) -> bool:
+    """与 WorkBuddy 官方 isSafeId 一致：仅允许字母、数字、下划线与连字符。"""
+    return bool(value) and SAFE_SESSION_ID_RE.match(value) is not None
+
+
+def _djb2_base36(text: str) -> str:
+    value = 5381
+    for byte in text.encode("utf-8"):
+        value = ((value * 33) ^ byte) & 0xFFFFFFFF
+    if value == 0:
+        return "0"
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = []
+    while value:
+        out.append(chars[value % 36])
+        value //= 36
+    return "".join(reversed(out))
+
+
+def _compress_workspace_path_name(cwd: str) -> str:
+    """与 WorkBuddy 官方 compressWorkspacePathName 保持一致。"""
+    base = re.sub(r"[/\\:]", "-", cwd)
+    base = re.sub(r"^-+", "", base)
+    base = re.sub(r"-+$", "", base)
+    base = re.sub(r"-+", "-", base)
+    if not base:
+        return ""
+    if len(base.encode("utf-8")) <= 255:
+        return base
+    parts = []
+    used = 0
+    for ch in base:
+        size = len(ch.encode("utf-8"))
+        if used + size > 180:
+            break
+        parts.append(ch)
+        used += size
+    return f"{''.join(parts)}-{_djb2_base36(base)}"
+
+
+def _is_safe_slug(slug: str) -> bool:
+    return (
+        bool(slug)
+        and slug not in (".", "..")
+        and "/" not in slug
+        and "\\" not in slug
+        and "\x00" not in slug
+        and len(slug.encode("utf-8")) <= 255
+    )
+
+
+def _config_dir_target(rel_parts: tuple[str, ...], warnings: list[dict]) -> Path | None:
+    """返回 CONFIG_DIR 下存在且安全的本地文件/目录路径；符号链接逃逸时记录警告。"""
+    try:
+        if not CONFIG_DIR.is_dir():
+            return None
+        root_abs = Path(os.path.abspath(str(CONFIG_DIR)))
+        root_real = root_abs.resolve(strict=True)
+    except OSError:
+        return None
+    target = root_abs.joinpath(*rel_parts)
+    target_abs = Path(os.path.abspath(str(target)))
+    try:
+        target_abs.relative_to(root_abs)
+    except ValueError:
+        warnings.append({"path": str(target_abs), "reason": "路径不在 WorkBuddy 配置目录内，已跳过"})
+        return None
+    if target_abs == root_abs:
+        return None
+    try:
+        target_real = target_abs.resolve(strict=False)
+    except OSError:
+        target_real = target_abs
+    if target_real == root_real or root_real not in target_real.parents:
+        if os.path.lexists(target_abs):
+            warnings.append({"path": str(target_abs), "reason": "目标指向配置目录之外，已跳过"})
+        return None
+    if not os.path.lexists(target_abs):
+        return None
+    return target_abs
+
+
+def _session_file_plan(cid: str, cwd: str) -> tuple[list[Path], set[str], list[dict]]:
+    """列出某个对话在 WorkBuddy 配置目录下对应的聊天记录与附加文件。"""
+    targets: list[Path] = []
+    slugs: set[str] = set()
+    warnings: list[dict] = []
+    if not CONFIG_DIR.is_dir():
+        return targets, slugs, warnings
+
+    project_slugs: set[str] = set()
+    if cwd:
+        slug = _compress_workspace_path_name(cwd)
+        if _is_safe_slug(slug):
+            project_slugs.add(slug)
+    projects_dir = CONFIG_DIR / "projects"
+    try:
+        if projects_dir.is_dir() and not projects_dir.is_symlink():
+            for child in projects_dir.iterdir():
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                    if (child / f"{cid}.jsonl").exists() or (child / cid).exists():
+                        if _is_safe_slug(child.name):
+                            project_slugs.add(child.name)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    for slug in sorted(project_slugs):
+        slugs.add(slug)
+        for name in (
+            f"{cid}.jsonl",
+            cid,
+            f"{cid}.meta.json",
+            f"{cid}.quickask",
+            f"{cid}.file-rollback.ndjson",
+        ):
+            target = _config_dir_target(("projects", slug, name), warnings)
+            if target is not None:
+                targets.append(target)
+
+    encoded = urllib.parse.quote(cid, safe=URI_COMPONENT_SAFE)
+    rels = (
+        ("artifact-index", f"{cid}.json"),
+        ("changes-index", f"{encoded}.json"),
+        ("changes-detail", encoded),
+        ("plans", cid),
+        ("workspace", "sessions", cid),
+        ("space-history", "conversations", f"{cid}.json"),
+        ("file-history", cid),
+        ("tasks", cid),
+        ("todos", f"{cid}.json"),
+    )
+    for parts in rels:
+        target = _config_dir_target(parts, warnings)
+        if target is not None:
+            targets.append(target)
+    return targets, slugs, warnings
+
+
+def _space_file_plan(sid: str) -> tuple[list[Path], list[dict]]:
+    warnings: list[dict] = []
+    target = _config_dir_target(("space-history", "spaces", f"{sid}.json"), warnings)
+    return ([target] if target is not None else []), warnings
+
+
+def _evaluate_project_folder(folder_path: str, other_folders: list[str]) -> dict:
+    """校验项目目录是否可安全删除；返回存在性、可删除性与跳过原因。"""
+    raw = (folder_path or "").strip()
+    result = {
+        "folderExists": False,
+        "folderDeletable": False,
+        "folderDeleteReason": None,
+    }
+    if not raw:
+        result["folderDeleteReason"] = "未设置项目目录"
+        return result
+    path_obj = Path(raw)
+    if not path_obj.is_absolute():
+        result["folderDeleteReason"] = "项目目录不是绝对路径，已跳过磁盘清理"
+        return result
+    path_obj = Path(os.path.abspath(str(path_obj)))
+    if not os.path.lexists(path_obj):
+        result["folderDeleteReason"] = "项目目录不存在"
+        return result
+    result["folderExists"] = True
+    try:
+        st = os.lstat(path_obj)
+    except OSError as exc:
+        result["folderDeleteReason"] = f"无法读取项目目录：{exc}"
+        return result
+    if stat_mod.S_ISLNK(st.st_mode):
+        result["folderDeleteReason"] = "项目目录是符号链接，已跳过磁盘清理"
+        return result
+    if not stat_mod.S_ISDIR(st.st_mode):
+        result["folderDeleteReason"] = "项目路径不是目录，已跳过磁盘清理"
+        return result
+
+    try:
+        root_real = WORKSPACE_ROOT.resolve(strict=True) if WORKSPACE_ROOT.is_dir() else None
+    except OSError:
+        root_real = None
+    if root_real is None:
+        result["folderDeleteReason"] = f"工作区根目录不存在：{WORKSPACE_ROOT}"
+        return result
+    try:
+        real = path_obj.resolve(strict=True)
+    except OSError as exc:
+        result["folderDeleteReason"] = f"无法解析项目目录：{exc}"
+        return result
+    if real == root_real or root_real not in real.parents:
+        result["folderDeleteReason"] = f"不在可清理的工作区根目录内（{WORKSPACE_ROOT}）"
+        return result
+    if os.path.ismount(str(path_obj)):
+        result["folderDeleteReason"] = "项目目录是挂载点，已跳过磁盘清理"
+        return result
+
+    home_real = HOME.resolve(strict=False)
+    if real == home_real or real in home_real.parents:
+        result["folderDeleteReason"] = "不能删除用户主目录或其上级目录，已跳过磁盘清理"
+        return result
+    for item in (CONFIG_DIR, DB_FILE, DB_BACKUP_DIR, MODELS_FILE, APP_DIR):
+        try:
+            protected = item.resolve(strict=False)
+        except OSError:
+            continue
+        if real == protected or real in protected.parents or protected in real.parents:
+            result["folderDeleteReason"] = "项目目录与 WorkBuddy 配置或服务目录重叠，已跳过磁盘清理"
+            return result
+
+    for other in other_folders:
+        if not other or not other.strip():
+            continue
+        other_path = Path(other.strip())
+        if not other_path.is_absolute():
+            continue
+        try:
+            other_real = Path(os.path.abspath(str(other_path))).resolve(strict=False)
+        except OSError:
+            continue
+        if other_real == real or real in other_real.parents or other_real in real.parents:
+            result["folderDeleteReason"] = "项目目录与其他活跃项目目录重叠，已跳过磁盘清理"
+            return result
+
+    result["folderDeletable"] = True
+    return result
+
+
+def _read_artifact_paths(index_path: Path) -> set[Path]:
+    try:
+        st = os.lstat(index_path)
+        if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISREG(st.st_mode):
+            return set()
+        if st.st_size > MAX_ARTIFACT_INDEX_BYTES:
+            return set()
+        with open(index_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, UnicodeError):
+        return set()
+    if not isinstance(data, dict) or not isinstance(data.get("artifacts"), list):
+        return set()
+    paths: set[Path] = set()
+    for item in data["artifacts"]:
+        if not isinstance(item, dict):
+            continue
+        uri = item.get("uri")
+        if not isinstance(uri, str):
+            continue
+        try:
+            parsed = urllib.parse.urlparse(uri)
+        except ValueError:
+            continue
+        if parsed.scheme.lower() != "file":
+            continue
+        if parsed.netloc not in ("", "localhost"):
+            continue
+        raw_path = urllib.parse.unquote(parsed.path)
+        if not raw_path.startswith("/"):
+            continue
+        paths.add(Path(os.path.abspath(raw_path)))
+    return paths
+
+
+def _artifact_file_references() -> dict[str, set[Path]]:
+    mapping: dict[str, set[Path]] = {}
+    base = CONFIG_DIR / "artifact-index"
+    try:
+        if not base.is_dir() or base.is_symlink():
+            return mapping
+        entries = list(base.iterdir())
+    except OSError:
+        return mapping
+    for entry in entries:
+        if not entry.name.endswith(".json"):
+            continue
+        cid = entry.name[:-5]
+        if not cid:
+            continue
+        # 即使文件名不符合安全 ID 规则，也保留其引用路径，避免把被引用的文件误判为独占。
+        mapping[cid] = _read_artifact_paths(entry)
+    return mapping
+
+
+def _safe_output_cwd_root(cwd: str) -> Path | None:
+    if not isinstance(cwd, str) or not cwd.strip():
+        return None
+    path_obj = Path(cwd.strip())
+    if not path_obj.is_absolute():
+        return None
+    try:
+        real = path_obj.resolve(strict=True)
+    except OSError:
+        return None
+    if not real.is_dir() or len(real.parts) <= 2:
+        return None
+    home_real = HOME.resolve(strict=False)
+    if real == home_real or real in home_real.parents:
+        return None
+    config_real = CONFIG_DIR.resolve(strict=False)
+    if real == config_real or real in config_real.parents or config_real in real.parents:
+        return None
+    for item in (DB_FILE, DB_BACKUP_DIR, MODELS_FILE, APP_DIR):
+        try:
+            protected = item.resolve(strict=False)
+        except OSError:
+            continue
+        if real == protected or real in protected.parents or protected in real.parents:
+            return None
+    return real
+
+
+def _plan_output_file_targets(
+    target_ids: set[str],
+    cwd_by_id: dict[str, str],
+    refs: dict[str, set[Path]] | None = None,
+    covered_folder: Path | None = None,
+) -> dict:
+    """筛选对话独占、位于允许工作区内的普通产出文件。"""
+    if refs is None:
+        refs = _artifact_file_references()
+    target_paths: set[Path] = set()
+    for cid in target_ids:
+        target_paths.update(refs.get(cid, set()))
+    other_paths: set[Path] = set()
+    for cid, paths in refs.items():
+        if cid not in target_ids:
+            other_paths.update(paths)
+    other_real = {os.path.realpath(str(p)) for p in other_paths}
+
+    roots: list[Path] = []
+    try:
+        if WORKSPACE_ROOT.is_dir():
+            roots.append(WORKSPACE_ROOT.resolve(strict=True))
+    except OSError:
+        pass
+    for cid in target_ids:
+        root = _safe_output_cwd_root(cwd_by_id.get(cid, ""))
+        if root is not None:
+            roots.append(root)
+    dedup_roots: list[Path] = []
+    seen_roots: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key not in seen_roots:
+            seen_roots.add(key)
+            dedup_roots.append(root)
+    roots = dedup_roots
+
+    config_real = CONFIG_DIR.resolve(strict=False)
+    covered_real: Path | None = None
+    if covered_folder is not None:
+        try:
+            covered_real = covered_folder.resolve(strict=True)
+        except OSError:
+            covered_real = None
+
+    result = {
+        "targets": [],
+        "totalFiles": len(target_paths),
+        "sharedKept": 0,
+        "outsideKept": 0,
+        "hiddenKept": 0,
+        "coveredByFolder": 0,
+        "otherKept": 0,
+        "warnings": [],
+    }
+    seen_real: set[str] = set()
+    for path_obj in sorted(target_paths, key=lambda item: str(item)):
+        real_str = os.path.realpath(str(path_obj))
+        real_path = Path(real_str)
+        if real_str in seen_real:
+            continue
+        try:
+            st = os.lstat(path_obj)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result["otherKept"] += 1
+            result["warnings"].append({"path": str(path_obj), "reason": f"无法读取，已跳过：{exc}"})
+            continue
+        if covered_real is not None and (real_path == covered_real or covered_real in real_path.parents):
+            result["coveredByFolder"] += 1
+            seen_real.add(real_str)
+            continue
+        if real_str in other_real:
+            result["sharedKept"] += 1
+            continue
+        if stat_mod.S_ISLNK(st.st_mode):
+            result["otherKept"] += 1
+            result["warnings"].append({"path": str(path_obj), "reason": "是符号链接，已跳过"})
+            continue
+        if not stat_mod.S_ISREG(st.st_mode):
+            result["otherKept"] += 1
+            continue
+        if real_path == config_real or config_real in real_path.parents:
+            result["otherKept"] += 1
+            result["warnings"].append({"path": str(path_obj), "reason": "位于 WorkBuddy 配置目录内，已跳过"})
+            continue
+        matched_root = next(
+            (root for root in roots if real_path != root and root in real_path.parents),
+            None,
+        )
+        if matched_root is None:
+            result["outsideKept"] += 1
+            result["warnings"].append({"path": str(path_obj), "reason": "不在可清理的工作区目录内，已跳过"})
+            continue
+        rel_parts = real_path.relative_to(matched_root).parts
+        if any(part.startswith(".") for part in rel_parts):
+            result["hiddenKept"] += 1
+            result["warnings"].append({"path": str(path_obj), "reason": "位于隐藏目录或隐藏文件中，已跳过"})
+            continue
+        result["targets"].append(path_obj)
+        seen_real.add(real_str)
+    return result
+
+
+def _dedupe_delete_targets(targets: list[Path]) -> list[Path]:
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for target in targets:
+        abs_str = os.path.abspath(str(target))
+        if abs_str in seen:
+            continue
+        seen.add(abs_str)
+        unique.append(Path(abs_str))
+    unique.sort(key=lambda item: len(item.parts))
+    kept: list[Path] = []
+    for target in unique:
+        if any(parent == target or parent in target.parents for parent in kept):
+            continue
+        kept.append(target)
+    return kept
+
+
+def _remove_path(path: Path) -> None:
+    st = os.lstat(path)
+    if stat_mod.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
+class _StagedDeletion:
+    """先把文件/目录重命名到同目录隐藏暂存夹，数据库提交成功后再彻底删除。"""
+
+    def __init__(self) -> None:
+        self.token = uuid.uuid4().hex[:12]
+        self.moves: list[tuple[Path, Path]] = []
+        self.staging_dirs: list[Path] = []
+        self._by_parent: dict[str, Path] = {}
+
+    def stage(self, target: Path) -> None:
+        parent = target.parent
+        key = str(parent)
+        staging_dir = self._by_parent.get(key)
+        if staging_dir is None:
+            staging_dir = parent / f".wbmm-delete-{self.token}"
+            os.mkdir(staging_dir, 0o700)
+            self.staging_dirs.append(staging_dir)
+            self._by_parent[key] = staging_dir
+        dest = staging_dir / target.name
+        os.rename(target, dest)
+        self.moves.append((target, dest))
+
+    def rollback(self) -> list[str]:
+        errors: list[str] = []
+        for target, dest in reversed(self.moves):
+            try:
+                if os.path.lexists(dest):
+                    os.makedirs(target.parent, exist_ok=True)
+                    os.rename(dest, target)
+            except OSError as exc:
+                errors.append(f"恢复 {target} 失败：{exc}")
+        for staging_dir in reversed(self.staging_dirs):
+            try:
+                os.rmdir(staging_dir)
+            except OSError:
+                pass
+        self.moves.clear()
+        return errors
+
+    def purge(self) -> list[dict]:
+        errors: list[dict] = []
+        for staging_dir in self.staging_dirs:
+            try:
+                _remove_path(staging_dir)
+            except OSError as exc:
+                errors.append({"path": str(staging_dir), "error": str(exc)})
+        return errors
+
+
+def _stage_delete_targets(targets: list[Path]) -> _StagedDeletion:
+    stage = _StagedDeletion()
+    try:
+        for target in targets:
+            if not os.path.lexists(target):
+                continue
+            stage.stage(target)
+    except OSError as exc:
+        restore_errors = stage.rollback()
+        message = f"清理本地文件失败，已取消删除：{exc}"
+        if restore_errors:
+            message += "；恢复文件时出现问题：" + "；".join(restore_errors)
+        raise ApiError(500, message) from exc
+    return stage
+
+
+def _prune_empty_project_dirs(slugs: set[str]) -> tuple[list[str], list[dict]]:
+    pruned: list[str] = []
+    errors: list[dict] = []
+    if not slugs:
+        return pruned, errors
+    projects_dir = CONFIG_DIR / "projects"
+    try:
+        if not projects_dir.is_dir() or projects_dir.is_symlink():
+            return pruned, errors
+        root_abs = Path(os.path.abspath(str(projects_dir)))
+        root_real = root_abs.resolve(strict=True)
+    except OSError:
+        return pruned, errors
+    for slug in sorted(slugs):
+        if not _is_safe_slug(slug):
+            continue
+        target = root_abs / slug
+        try:
+            st = os.lstat(target)
+            if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISDIR(st.st_mode):
+                continue
+            real = target.resolve(strict=True)
+            if real == root_real or root_real not in real.parents:
+                continue
+            names = [name for name in os.listdir(target) if name != ".DS_Store"]
+            if names:
+                continue
+            ds_store = target / ".DS_Store"
+            if os.path.lexists(ds_store):
+                st_ds = os.lstat(ds_store)
+                if stat_mod.S_ISDIR(st_ds.st_mode):
+                    continue
+                os.unlink(ds_store)
+            os.rmdir(target)
+            pruned.append(slug)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append({"path": str(target), "error": str(exc)})
+    return pruned, errors
+
+
+def _delete_session_aux_rows(con: sqlite3.Connection, session_ids: list[str]) -> None:
+    if not session_ids:
+        return
+    try:
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.DatabaseError:
+        return
+    placeholders = ",".join("?" for _ in session_ids)
+    for table in ("session_usage", "session_turn_interruptions"):
+        if table not in tables:
+            continue
+        try:
+            cols = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+            if "session_id" in cols:
+                con.execute(
+                    f"DELETE FROM {table} WHERE session_id IN ({placeholders})",
+                    session_ids,
+                )
+        except sqlite3.DatabaseError:
+            continue
+
+
+def _cleanup_summary(
+    plan_warnings: list[dict],
+    output_plan: dict | None,
+    staged_count: int,
+    staged_output_count: int,
+    pruned: list[str],
+    cleanup_errors: list[dict],
+) -> dict:
+    summary = {
+        "filesRemoved": staged_count,
+        "sessionFilesRemoved": max(0, staged_count - staged_output_count),
+        "outputFilesRemoved": staged_output_count,
+        "prunedProjectDirs": len(pruned),
+        "errors": cleanup_errors,
+        "warnings": plan_warnings,
+    }
+    if output_plan is not None:
+        summary.update({
+            "outputFilesSharedKept": output_plan["sharedKept"],
+            "outputFilesOutsideKept": output_plan["outsideKept"],
+            "outputFilesHiddenKept": output_plan["hiddenKept"],
+            "outputFilesCoveredByFolder": output_plan["coveredByFolder"],
+            "outputFilesOtherKept": output_plan["otherKept"],
+        })
+    return summary
+
 def workbuddy_state() -> dict:
     backups = _list_db_backups()
     state = {
@@ -1049,6 +1663,7 @@ def workbuddy_state() -> dict:
         "available": False,
         "dbPath": str(DB_FILE),
         "backupDir": str(DB_BACKUP_DIR),
+        "workspaceRoot": str(WORKSPACE_ROOT),
         "maxBackups": MAX_DB_BACKUPS,
         "backupCount": len(backups),
         "latestBackup": _workbuddy_backup_info(backups[0]) if backups else None,
@@ -1104,16 +1719,25 @@ def workbuddy_state() -> dict:
 
     spaces = []
     space_names: dict[str, str] = {}
+    space_folders: dict[str, str] = {}
+    for row in space_rows:
+        space_id = _db_text(row["id"])
+        space_folders[space_id] = _db_text(row["create_folder_path"]) or _db_text(row["primary_folder_path"])
     for row in space_rows:
         space_id = _db_text(row["id"])
         name = _db_text(row["name"])
         folder = _db_text(row["create_folder_path"]) or _db_text(row["primary_folder_path"])
+        other_folders = [f for oid, f in space_folders.items() if oid != space_id and f]
+        folder_eval = _evaluate_project_folder(folder, other_folders)
         space = {
             "id": space_id,
             "name": name,
             "folderPath": folder,
             "createFolderPath": _db_text(row["create_folder_path"]),
             "primaryFolderPath": _db_text(row["primary_folder_path"]),
+            "folderExists": folder_eval["folderExists"],
+            "folderDeletable": folder_eval["folderDeletable"],
+            "folderDeleteReason": folder_eval["folderDeleteReason"],
             "pinned": bool(row["pinned"]),
             "sortOrder": _db_ms(row["sort_order"]),
             "status": _db_text(row["status"]),
@@ -1160,6 +1784,52 @@ def workbuddy_state() -> dict:
             "lastActivityAt": _db_ms(row["last_activity_at"]),
         })
 
+    # 预览每个本地对话可选的产出文件（独占且位于允许工作区内）
+    artifact_refs = _artifact_file_references()
+    for conv in conversations:
+        conv["outputFileCount"] = 0
+        conv["outputFiles"] = []
+        conv["outputFilesTruncated"] = False
+        if conv["transport"] != "local":
+            continue
+        try:
+            plan = _plan_output_file_targets(
+                {conv["id"]},
+                {conv["id"]: conv["cwd"]},
+                refs=artifact_refs,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        files = [str(p) for p in plan["targets"]]
+        conv["outputFileCount"] = len(files)
+        conv["outputFiles"] = files[:30]
+        conv["outputFilesTruncated"] = len(files) > 30
+
+    # 预览每个项目下全部可见本地对话的独占产出文件（勾选删除对话时可一并删除）
+    for space in spaces:
+        space_id = space["id"]
+        members = [
+            c for c in conversations
+            if c["transport"] == "local" and c.get("spaceId") == space_id
+        ]
+        space["outputFileCount"] = 0
+        space["outputFiles"] = []
+        space["outputFilesTruncated"] = False
+        if not members:
+            continue
+        try:
+            plan = _plan_output_file_targets(
+                {c["id"] for c in members},
+                {c["id"]: c["cwd"] for c in members},
+                refs=artifact_refs,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        files = [str(p) for p in plan["targets"]]
+        space["outputFileCount"] = len(files)
+        space["outputFiles"] = files[:30]
+        space["outputFilesTruncated"] = len(files) > 30
+
     local_count = sum(1 for c in conversations if c["transport"] == "local")
     state.update({
         "available": True,
@@ -1175,15 +1845,24 @@ def workbuddy_state() -> dict:
     return state
 
 
-def delete_workbuddy_conversation(conversation_id: str) -> dict:
+def delete_workbuddy_conversation(conversation_id: str, delete_output_files: bool = False) -> dict:
     cid = _validate_wb_id(conversation_id, "对话 ID")
+    if not _is_safe_session_id(cid):
+        raise ApiError(400, "对话 ID 含不支持的字符，无法安全清理本地文件")
+    if not isinstance(delete_output_files, bool):
+        raise ApiError(400, "deleteOutputFiles 必须为布尔值")
+
     with DB_LOCK:
         con = _workbuddy_connect()
+        stage: _StagedDeletion | None = None
         try:
             _workbuddy_assert_schema(con)
             try:
                 row = con.execute(
-                    "SELECT id, title, custom_title, transport, status, deleted_at FROM sessions WHERE id = ?",
+                    """
+                    SELECT id, title, custom_title, transport, status, deleted_at, cwd
+                    FROM sessions WHERE id = ?
+                    """,
                     (cid,),
                 ).fetchone()
             except sqlite3.DatabaseError as exc:
@@ -1198,24 +1877,49 @@ def delete_workbuddy_conversation(conversation_id: str) -> dict:
             if status in RUNNING_STATUSES:
                 raise ApiError(409, "该对话当前处于运行中状态，请先在 WorkBuddy 中停止后再删除")
             title = _db_text(row["custom_title"]).strip() or _db_text(row["title"]).strip()
+            cwd = _db_text(row["cwd"])
+
+            file_targets, slugs, plan_warnings = _session_file_plan(cid, cwd)
+            output_targets: list[Path] = []
+            output_plan = None
+            if delete_output_files:
+                output_plan = _plan_output_file_targets({cid}, {cid: cwd})
+                output_targets = output_plan["targets"]
+                plan_warnings = plan_warnings + output_plan["warnings"]
+
+            all_targets = _dedupe_delete_targets(file_targets + output_targets)
             backup = _create_db_backup()
+            stage = _stage_delete_targets(all_targets)
+            staged_originals = {target for target, _ in stage.moves}
+            staged_count = len(stage.moves)
+            staged_output_count = sum(
+                1 for target in output_targets if target in staged_originals
+            )
+
             now = int(time.time() * 1000)
+            status_placeholders = ",".join("?" for _ in RUNNING_STATUSES_ORDERED)
             try:
                 con.execute("BEGIN IMMEDIATE")
                 cur = con.execute(
-                    """
+                    f"""
                     UPDATE sessions
                     SET deleted_at = ?, updated_at = ?, unread = 0
                     WHERE id = ? AND transport = 'local'
                       AND (deleted_at IS NULL OR deleted_at < 0)
+                      AND lower(trim(COALESCE(status, ''))) NOT IN ({status_placeholders})
                     """,
-                    (now, now, cid),
+                    (now, now, cid, *RUNNING_STATUSES_ORDERED),
                 )
                 if cur.rowcount != 1:
                     con.execute("ROLLBACK")
                     raise ApiError(409, "对话状态已变化，删除未完成，请刷新后重试")
+                _delete_session_aux_rows(con, [cid])
                 con.execute("COMMIT")
             except ApiError:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
             except sqlite3.OperationalError as exc:
                 try:
@@ -1229,21 +1933,57 @@ def delete_workbuddy_conversation(conversation_id: str) -> dict:
                 except sqlite3.Error:
                     pass
                 raise ApiError(500, f"写入 WorkBuddy 数据库失败：{exc}") from exc
+
+            purge_errors = stage.purge()
+            stage = None
+            pruned, prune_errors = _prune_empty_project_dirs(slugs)
+            cleanup = _cleanup_summary(
+                plan_warnings,
+                output_plan,
+                staged_count,
+                staged_output_count,
+                pruned,
+                purge_errors + prune_errors,
+            )
+        except Exception:
+            if stage is not None:
+                stage.rollback()
+            raise
         finally:
             con.close()
 
     state = workbuddy_state()
-    state["deleted"] = {"id": cid, "title": title}
+    state["deleted"] = {
+        "id": cid,
+        "title": title,
+        "deleteOutputFiles": delete_output_files,
+        "cleanup": cleanup,
+    }
     state["backup"] = backup
     return state
 
 
-def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
+def delete_workbuddy_space(
+    space_id: str,
+    delete_conversations: bool,
+    delete_output_files: bool = False,
+    delete_project_folder: bool = True,
+) -> dict:
     sid = _validate_wb_id(space_id, "项目 ID")
+    if not _is_safe_session_id(sid):
+        raise ApiError(400, "项目 ID 含不支持的字符，无法安全清理本地文件")
     if not isinstance(delete_conversations, bool):
         raise ApiError(400, "deleteConversations 必须为布尔值")
+    if not isinstance(delete_output_files, bool):
+        raise ApiError(400, "deleteOutputFiles 必须为布尔值")
+    if not isinstance(delete_project_folder, bool):
+        raise ApiError(400, "deleteProjectFolder 必须为布尔值")
+    if delete_output_files and not delete_conversations:
+        raise ApiError(400, "只有同时删除项目下的对话时，才能删除对话产出文件")
+
     with DB_LOCK:
         con = _workbuddy_connect()
+        stage: _StagedDeletion | None = None
         try:
             _workbuddy_assert_schema(con)
             try:
@@ -1267,7 +2007,7 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
             try:
                 session_rows = con.execute(
                     """
-                    SELECT id, title, status FROM sessions
+                    SELECT id, title, status, cwd FROM sessions
                     WHERE space_id = ? AND user_id = ? AND transport = 'local'
                       AND (deleted_at IS NULL OR deleted_at < 0)
                     """,
@@ -1275,19 +2015,95 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
                 ).fetchall()
             except sqlite3.DatabaseError as exc:
                 raise ApiError(500, f"读取项目下的对话失败：{exc}") from exc
-            if delete_conversations:
-                running = [
-                    r for r in session_rows
-                    if _db_text(r["status"]).strip().lower() in RUNNING_STATUSES
-                ]
-                if running:
-                    raise ApiError(
-                        409,
-                        f"该项目下有 {len(running)} 条对话正在运行，请先在 WorkBuddy 中停止后再删除",
+            running_rows = [
+                row for row in session_rows
+                if _db_text(row["status"]).strip().lower() in RUNNING_STATUSES
+            ]
+            if delete_conversations and running_rows:
+                raise ApiError(
+                    409,
+                    f"该项目下有 {len(running_rows)} 条对话正在运行，请先在 WorkBuddy 中停止后再删除",
+                )
+            selected_rows = list(session_rows) if delete_conversations else []
+            selected_ids = [_db_text(row["id"]) for row in selected_rows]
+            for cid in selected_ids:
+                if not _is_safe_session_id(cid):
+                    raise ApiError(500, f"项目下的对话 ID 含不支持的字符，无法安全清理本地文件：{cid}")
+
+            folder_path = _db_text(space["create_folder_path"]) or _db_text(space["primary_folder_path"])
+            other_folders: list[str] = []
+            try:
+                other_rows = con.execute(
+                    """
+                    SELECT create_folder_path, primary_folder_path FROM spaces
+                    WHERE id != ? AND transport = 'local' AND status = 'active'
+                      AND (deleted_at IS NULL OR deleted_at < 0)
+                    """,
+                    (sid,),
+                ).fetchall()
+                for other_row in other_rows:
+                    other_folder = (
+                        _db_text(other_row["create_folder_path"])
+                        or _db_text(other_row["primary_folder_path"])
                     )
+                    if other_folder:
+                        other_folders.append(other_folder)
+            except sqlite3.DatabaseError:
+                other_folders = []
+
+            folder_eval = _evaluate_project_folder(folder_path, other_folders)
+            folder_target: Path | None = None
+            folder_delete_reason: str | None = folder_eval["folderDeleteReason"]
+            if delete_project_folder:
+                if folder_eval["folderDeletable"]:
+                    if running_rows:
+                        folder_delete_reason = "项目下有对话正在运行，已保留项目文件夹"
+                    else:
+                        folder_target = Path(os.path.abspath(folder_path))
+                        folder_delete_reason = None
+            elif folder_eval["folderDeletable"]:
+                folder_delete_reason = "未勾选删除项目文件夹"
+
+            targets: list[Path] = []
+            slugs: set[str] = set()
+            plan_warnings: list[dict] = []
+            space_targets, space_warnings = _space_file_plan(sid)
+            targets.extend(space_targets)
+            plan_warnings.extend(space_warnings)
+            for row in selected_rows:
+                cid = _db_text(row["id"])
+                cwd = _db_text(row["cwd"])
+                file_targets, file_slugs, file_warnings = _session_file_plan(cid, cwd)
+                targets.extend(file_targets)
+                slugs.update(file_slugs)
+                plan_warnings.extend(file_warnings)
+
+            output_targets: list[Path] = []
+            output_plan = None
+            if delete_output_files and selected_ids:
+                cwd_by_id = {_db_text(row["id"]): _db_text(row["cwd"]) for row in selected_rows}
+                output_plan = _plan_output_file_targets(
+                    set(selected_ids),
+                    cwd_by_id,
+                    covered_folder=folder_target,
+                )
+                output_targets = output_plan["targets"]
+                targets.extend(output_targets)
+                plan_warnings.extend(output_plan["warnings"])
+
+            if folder_target is not None:
+                targets.append(folder_target)
+            all_targets = _dedupe_delete_targets(targets)
             backup = _create_db_backup()
+            stage = _stage_delete_targets(all_targets)
+            staged_originals = {target for target, _ in stage.moves}
+            staged_count = len(stage.moves)
+            staged_output_count = sum(
+                1 for target in output_targets if target in staged_originals
+            )
+            folder_was_staged = folder_target is not None and folder_target in staged_originals
+
             now = int(time.time() * 1000)
-            selected_ids = [_db_text(r["id"]) for r in session_rows]
             deleted_count = 0
             unbound_count = 0
             try:
@@ -1305,16 +2121,25 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
                     con.execute("ROLLBACK")
                     raise ApiError(409, "项目状态已变化，删除未完成，请刷新后重试")
                 if delete_conversations:
-                    cur2 = con.execute(
-                        """
-                        UPDATE sessions
-                        SET deleted_at = ?, updated_at = ?, unread = 0
-                        WHERE space_id = ? AND user_id = ? AND transport = 'local'
-                          AND (deleted_at IS NULL OR deleted_at < 0)
-                        """,
-                        (now, now, sid, user_id),
-                    )
-                    deleted_count = max(0, int(cur2.rowcount))
+                    if selected_ids:
+                        id_placeholders = ",".join("?" for _ in selected_ids)
+                        status_placeholders = ",".join("?" for _ in RUNNING_STATUSES_ORDERED)
+                        cur2 = con.execute(
+                            f"""
+                            UPDATE sessions
+                            SET deleted_at = ?, updated_at = ?, unread = 0
+                            WHERE id IN ({id_placeholders})
+                              AND transport = 'local'
+                              AND (deleted_at IS NULL OR deleted_at < 0)
+                              AND lower(trim(COALESCE(status, ''))) NOT IN ({status_placeholders})
+                            """,
+                            (now, now, *selected_ids, *RUNNING_STATUSES_ORDERED),
+                        )
+                        if cur2.rowcount != len(selected_ids):
+                            con.execute("ROLLBACK")
+                            raise ApiError(409, "项目下对话状态已变化，删除未完成，请刷新后重试")
+                        _delete_session_aux_rows(con, selected_ids)
+                        deleted_count = len(selected_ids)
                 else:
                     cur2 = con.execute(
                         """
@@ -1328,6 +2153,10 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
                     unbound_count = max(0, int(cur2.rowcount))
                 con.execute("COMMIT")
             except ApiError:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
             except sqlite3.OperationalError as exc:
                 try:
@@ -1341,8 +2170,28 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
                 except sqlite3.Error:
                     pass
                 raise ApiError(500, f"写入 WorkBuddy 数据库失败：{exc}") from exc
-            folder_path = _db_text(space["create_folder_path"]) or _db_text(space["primary_folder_path"])
+
+            purge_errors = stage.purge()
+            stage = None
+            pruned, prune_errors = _prune_empty_project_dirs(slugs)
+            cleanup = _cleanup_summary(
+                plan_warnings,
+                output_plan,
+                staged_count,
+                staged_output_count,
+                pruned,
+                purge_errors + prune_errors,
+            )
+            folder_deleted = folder_was_staged and not purge_errors
+            if folder_deleted:
+                folder_delete_reason = None
+            elif folder_target is not None and folder_delete_reason is None:
+                folder_delete_reason = "项目文件夹清理失败，请检查服务日志"
             space_name = _db_text(space["name"])
+        except Exception:
+            if stage is not None:
+                stage.rollback()
+            raise
         finally:
             con.close()
 
@@ -1351,11 +2200,16 @@ def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
         "id": sid,
         "name": space_name,
         "deleteConversations": delete_conversations,
+        "deleteOutputFiles": delete_output_files,
+        "deleteProjectFolder": delete_project_folder,
         "deletedConversationIds": selected_ids if delete_conversations else [],
         "deletedConversationCount": deleted_count,
         "unboundConversationCount": unbound_count,
         "folderPath": folder_path,
-        "folderKept": True,
+        "folderDeleted": folder_deleted,
+        "folderKept": not folder_deleted,
+        "folderDeleteReason": folder_delete_reason,
+        "cleanup": cleanup,
     }
     state["backup"] = backup
     return state
@@ -1561,7 +2415,13 @@ class Handler(BaseHTTPRequestHandler):
                     conv_id = body.get("id")
                     if not isinstance(conv_id, str) or not conv_id.strip():
                         raise ApiError(400, "缺少要删除的对话 ID")
-                    self._send_json(200, delete_workbuddy_conversation(conv_id))
+                    delete_outputs = body.get("deleteOutputFiles", False)
+                    if not isinstance(delete_outputs, bool):
+                        raise ApiError(400, "deleteOutputFiles 必须为布尔值")
+                    self._send_json(
+                        200,
+                        delete_workbuddy_conversation(conv_id, delete_outputs),
+                    )
                 elif path == "/api/workbuddy/spaces/delete":
                     space_id = body.get("id")
                     if not isinstance(space_id, str) or not space_id.strip():
@@ -1569,7 +2429,21 @@ class Handler(BaseHTTPRequestHandler):
                     delete_convs = body.get("deleteConversations", False)
                     if not isinstance(delete_convs, bool):
                         raise ApiError(400, "deleteConversations 必须为布尔值")
-                    self._send_json(200, delete_workbuddy_space(space_id, delete_convs))
+                    delete_outputs = body.get("deleteOutputFiles", False)
+                    if not isinstance(delete_outputs, bool):
+                        raise ApiError(400, "deleteOutputFiles 必须为布尔值")
+                    delete_folder = body.get("deleteProjectFolder", True)
+                    if not isinstance(delete_folder, bool):
+                        raise ApiError(400, "deleteProjectFolder 必须为布尔值")
+                    self._send_json(
+                        200,
+                        delete_workbuddy_space(
+                            space_id,
+                            delete_convs,
+                            delete_outputs,
+                            delete_folder,
+                        ),
+                    )
                 elif path == "/api/service/restart":
                     result = restart_service()
                     self._send_json(200, result)
