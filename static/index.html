@@ -35,6 +35,9 @@
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6Z"/><path d="m9 12 2 2 4-4"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></symbol>
   </svg>
 
   <div class="bg-aurora" aria-hidden="true"></div>
@@ -122,9 +125,24 @@
             <h2 id="models-title">自定义模型</h2>
             <p id="models-count" class="panel-sub">加载中…</p>
           </div>
-          <button type="button" id="new-model-btn" class="btn btn-primary-soft">
-            <svg class="icon"><use href="#i-plus"></use></svg>新建模型
-          </button>
+          <div class="panel-actions">
+            <button type="button" id="paste-model-btn" class="btn btn-outline" title="从剪贴板粘贴模型 JSON，填入表单创建新模型">
+              <svg class="icon"><use href="#i-paste"></use></svg>粘贴模型
+            </button>
+            <button type="button" id="new-model-btn" class="btn btn-primary-soft">
+              <svg class="icon"><use href="#i-plus"></use></svg>新建模型
+            </button>
+          </div>
+        </div>
+
+        <div class="model-search">
+          <div class="search-input-wrap">
+            <svg class="icon search-icon"><use href="#i-search"></use></svg>
+            <input type="search" id="model-search" placeholder="搜索模型名称、ID 或接口地址…" autocomplete="off" spellcheck="false" aria-label="搜索自定义模型">
+            <button type="button" id="clear-model-search" class="search-clear hidden" title="清空搜索" aria-label="清空搜索">
+              <svg class="icon xs"><use href="#i-x"></use></svg>
+            </button>
+          </div>
         </div>
 
         <div id="models-load-error" class="result-box error hidden" role="alert"></div>
@@ -346,6 +364,39 @@
   <footer class="footer">
     <span>WorkBuddy 模型管家 · 配置保存在本机，重启通过 <code>systemctl --user restart workbuddy.service</code> 执行</span>
   </footer>
+
+  <dialog id="paste-dialog" class="modal modal-wide" aria-labelledby="paste-title">
+    <div class="modal-inner">
+      <div class="modal-icon info"><svg class="icon"><use href="#i-paste"></use></svg></div>
+      <h3 id="paste-title">粘贴自定义模型</h3>
+      <div class="modal-body">
+        <p>在下方粘贴复制的模型 JSON（一个模型对象，或只包含一个模型的数组）。解析后会填入右侧表单，保存前可继续修改。</p>
+        <textarea id="paste-text" class="json-textarea mono" rows="9" spellcheck="false" autocomplete="off" placeholder='例如：&#10;{&#10;  "id": "deepseek-chat",&#10;  "name": "DeepSeek Chat",&#10;  "url": "https://api.deepseek.com/v1/chat/completions",&#10;  "apiKey": "sk-..."&#10;}'></textarea>
+        <div id="paste-error" class="paste-error hidden" role="alert"></div>
+        <p class="hint">提示：粘贴的模型不会自动设为默认模型；若模型 ID 已存在，会自动追加 <code>-copy</code> 作为新模型 ID。</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="paste-cancel" class="btn btn-outline">取消</button>
+        <button type="button" id="paste-apply" class="btn btn-primary">解析并填入表单</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="copy-dialog" class="modal modal-wide" aria-labelledby="copy-title">
+    <div class="modal-inner">
+      <div class="modal-icon info"><svg class="icon"><use href="#i-copy"></use></svg></div>
+      <h3 id="copy-title">复制模型配置</h3>
+      <div class="modal-body">
+        <p id="copy-desc">浏览器限制了自动写入剪贴板，请全选下面的 JSON 后手动复制（Ctrl+C）：</p>
+        <textarea id="copy-text" class="json-textarea mono" rows="9" readonly spellcheck="false"></textarea>
+        <p class="hint">配置中包含 API Key，请仅粘贴到可信的 WorkBuddy 模型管家页面。</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="copy-select-btn" class="btn btn-outline">全选并重试复制</button>
+        <button type="button" id="copy-dialog-close" class="btn btn-primary">关闭</button>
+      </div>
+    </div>
+  </dialog>
 
   <dialog id="confirm-dialog" class="modal">
     <div class="modal-inner">

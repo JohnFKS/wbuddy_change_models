@@ -19,6 +19,7 @@
     logs: [],
     logTimer: null,
     confirmCallback: null,
+    search: '',
   };
 
   // ------------------------------------------------------------------ //
@@ -130,6 +131,226 @@
   function initialOf(model) {
     const text = String(model.name || model.id || '?').trim();
     return text ? Array.from(text)[0].toUpperCase() : '?';
+  }
+
+  function filterModels(models, query) {
+    const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return models;
+    return models.filter((m) => {
+      const haystack = [m.id, m.name, m.url, m.vendor]
+        .filter((v) => v != null && v !== '')
+        .join(' ')
+        .toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }
+
+  function setSearch(value) {
+    state.search = String(value || '');
+    const input = $('model-search');
+    if (input && input.value !== state.search) input.value = state.search;
+    renderModels();
+  }
+
+  function makeUniqueModelId(baseId, models) {
+    const ids = new Set(models.map((m) => String(m.id || '')));
+    if (!ids.has(baseId)) return { id: baseId, renamed: false };
+    let n = 1;
+    let candidate = `${baseId}-copy`;
+    while (ids.has(candidate)) {
+      n += 1;
+      candidate = `${baseId}-copy-${n}`;
+    }
+    return { id: candidate, renamed: true };
+  }
+
+  function modelExportObject(model) {
+    const out = {
+      id: model.id || '',
+      name: model.name || model.id || '',
+      vendor: model.vendor || 'Custom',
+      url: model.url || '',
+    };
+    if (model.apiKey) out.apiKey = model.apiKey;
+    out.supportsToolCall = !!model.supportsToolCall;
+    out.supportsImages = !!model.supportsImages;
+    out.supportsReasoning = !!model.supportsReasoning;
+    out.useCustomProtocol = !!model.useCustomProtocol;
+    if (model.supportsReasoning) {
+      out.onlyReasoning = !!model.onlyReasoning;
+      const r = (model.reasoning && typeof model.reasoning === 'object') ? model.reasoning : {};
+      const ro = {};
+      const effort = r.defaultEffort || r.effort;
+      if (EFFORTS.includes(effort)) ro.defaultEffort = effort;
+      if (Array.isArray(r.supportedEfforts)) {
+        const supported = r.supportedEfforts.filter((e) => EFFORTS.includes(e));
+        if (supported.length) ro.supportedEfforts = supported;
+      }
+      if (r.canDisableThinking !== undefined) ro.canDisableThinking = r.canDisableThinking !== false;
+      if (Object.keys(ro).length) out.reasoning = ro;
+    }
+    if (model.maxInputTokens) out.maxInputTokens = Number(model.maxInputTokens);
+    if (model.maxOutputTokens) out.maxOutputTokens = Number(model.maxOutputTokens);
+    if (model.isDefault) out.isDefault = true;
+    return out;
+  }
+
+  function legacyCopyText(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.width = '1px';
+    ta.style.height = '1px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    let ok = false;
+    try {
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy');
+    } catch (err) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
+  function openCopyDialog(text) {
+    const dialog = $('copy-dialog');
+    $('copy-text').value = text;
+    if (dialog.open) dialog.close();
+    dialog.showModal();
+    setTimeout(() => {
+      const ta = $('copy-text');
+      ta.focus();
+      ta.select();
+    }, 30);
+  }
+
+  async function copyModel(model) {
+    const text = JSON.stringify(modelExportObject(model), null, 2);
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (err) {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        copied = legacyCopyText(text);
+      } catch (err) {
+        copied = false;
+      }
+    }
+    if (copied) {
+      toast(`已复制「${model.name || model.id}」的完整配置（含 API Key）`, 'success');
+    } else {
+      openCopyDialog(text);
+      toast('浏览器未允许自动复制，已打开手动复制窗口', 'info');
+    }
+  }
+
+  function parsePastedModel(text) {
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch (err) {
+      throw new Error('不是合法的 JSON，请检查是否粘贴完整');
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.model && typeof data.model === 'object') {
+      data = data.model;
+    }
+    if (Array.isArray(data)) {
+      if (data.length === 0) throw new Error('粘贴内容中没有模型');
+      if (data.length > 1) throw new Error(`一次只能粘贴一个模型（检测到 ${data.length} 个）`);
+      data = data[0];
+    } else if (data && typeof data === 'object' && Array.isArray(data.models)) {
+      if (data.models.length === 0) throw new Error('粘贴内容中没有模型');
+      if (data.models.length > 1) throw new Error(`一次只能粘贴一个模型（检测到 ${data.models.length} 个）`);
+      data = data.models[0];
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('粘贴内容应为模型 JSON 对象');
+    }
+    if (typeof data.id !== 'string' || !data.id.trim()) {
+      throw new Error('粘贴的模型缺少 id 字段');
+    }
+    if (typeof data.url !== 'string' || !data.url.trim()) {
+      throw new Error('粘贴的模型缺少 url 字段');
+    }
+    return data;
+  }
+
+  function showPasteError(message) {
+    const box = $('paste-error');
+    box.textContent = message;
+    box.classList.remove('hidden');
+  }
+
+  function hidePasteError() {
+    const box = $('paste-error');
+    box.classList.add('hidden');
+    box.textContent = '';
+  }
+
+  function openPasteDialog() {
+    const dialog = $('paste-dialog');
+    const ta = $('paste-text');
+    hidePasteError();
+    ta.value = '';
+    if (dialog.open) dialog.close();
+    dialog.showModal();
+    setTimeout(() => ta.focus(), 30);
+    try {
+      const reader = navigator.clipboard && navigator.clipboard.readText;
+      if (reader) {
+        reader.call(navigator.clipboard).then((text) => {
+          if (dialog.open && !ta.value.trim() && text && text.trim()) {
+            ta.value = text.trim();
+            ta.focus();
+          }
+        }).catch(() => {});
+      }
+    } catch (err) {
+      // 局域网 HTTP 或浏览器权限受限时，用户可以直接在文本框中手动粘贴
+    }
+  }
+
+  function applyPasteDialog() {
+    const text = $('paste-text').value.trim();
+    if (!text) {
+      showPasteError('请先粘贴模型 JSON 内容');
+      return;
+    }
+    let data;
+    try {
+      data = parsePastedModel(text);
+    } catch (err) {
+      showPasteError(err.message);
+      return;
+    }
+    const models = (state.data && state.data.models) || [];
+    const baseId = data.id.trim();
+    const { id: newId, renamed } = makeUniqueModelId(baseId, models);
+    let name = typeof data.name === 'string' ? data.name.trim() : '';
+    if (renamed) name = name ? `${name} 副本` : `${baseId} 副本`;
+    const pasted = { ...data, id: newId, name };
+    $('paste-dialog').close();
+    fillFormFromPaste(pasted);
+    toast(renamed
+      ? `已粘贴模型，ID 已自动改为「${newId}」以避免重复，请确认后保存`
+      : `已粘贴模型「${name || newId}」，请确认后保存`, 'success');
+    setTimeout(() => {
+      const idInput = $('f-model-id');
+      idInput.focus({ preventScroll: true });
+      if (renamed) idInput.select();
+    }, 80);
   }
 
   // ------------------------------------------------------------------ //
@@ -378,6 +599,7 @@
           ${defaultAction}
           <span class="spacer"></span>
           ${testBtn}
+          <button type="button" class="btn btn-xs btn-outline" data-action="copy">${icon('copy')}复制</button>
           <button type="button" class="btn btn-xs btn-outline" data-action="edit">${icon('edit')}编辑</button>
           <button type="button" class="btn btn-xs btn-danger-ghost" data-action="delete">${icon('trash')}删除</button>
         </div>
@@ -396,10 +618,21 @@
       errEl.innerHTML = '';
     }
     const models = (data && data.models) || [];
+    const query = state.search.trim();
+    const visible = filterModels(models, query);
     const def = models.find((m) => m && m.isDefault);
-    $('models-count').textContent = models.length
-      ? `共 ${models.length} 个模型${def ? ` · 当前默认：${def.name || def.id}` : ' · 未设置默认模型'}`
-      : '还没有配置自定义模型';
+    const clearBtn = $('clear-model-search');
+    if (clearBtn) clearBtn.classList.toggle('hidden', !query);
+
+    if (!models.length) {
+      $('models-count').textContent = '还没有配置自定义模型';
+    } else if (query) {
+      $('models-count').textContent = `找到 ${visible.length} / ${models.length} 个模型`
+        + (def ? ` · 当前默认：${def.name || def.id}` : ' · 未设置默认模型');
+    } else {
+      $('models-count').textContent = `共 ${models.length} 个模型`
+        + (def ? ` · 当前默认：${def.name || def.id}` : ' · 未设置默认模型');
+    }
 
     if (!models.length) {
       listEl.innerHTML = `
@@ -407,11 +640,26 @@
           <div class="empty-illustration">${icon('spark')}</div>
           <strong>还没有自定义模型</strong>
           <p>在右侧填写接口地址、API Key 并获取模型列表，保存后重启 WorkBuddy 即可使用。</p>
-          <button type="button" class="btn btn-primary-soft" data-action="new">${icon('plus')}添加第一个模型</button>
+          <div class="empty-actions">
+            <button type="button" class="btn btn-primary-soft" data-action="new">${icon('plus')}添加第一个模型</button>
+            <button type="button" class="btn btn-outline" data-action="paste">${icon('paste')}粘贴模型</button>
+          </div>
         </div>`;
       return;
     }
-    listEl.innerHTML = models.map(cardHtml).join('');
+
+    if (!visible.length) {
+      listEl.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-illustration">${icon('search')}</div>
+          <strong>没有找到匹配的模型</strong>
+          <p>没有名称、ID 或地址包含「${esc(query)}」的模型，换个关键词试试。</p>
+          <button type="button" class="btn btn-outline" data-action="clear-search">${icon('x')}清空搜索</button>
+        </div>`;
+      return;
+    }
+
+    listEl.innerHTML = visible.map(cardHtml).join('');
   }
 
   // ------------------------------------------------------------------ //
@@ -668,23 +916,21 @@
     renderModels();
   }
 
-  function fillForm(model) {
-    state.editingId = model.id;
-    $('editor-title').textContent = '编辑模型';
-    $('editor-subtitle').textContent = `正在编辑「${model.name || model.id}」· 保存后更新 models.json`;
-    $('cancel-edit-btn').classList.remove('hidden');
-    $('save-btn-text').textContent = '保存修改';
+  function setFormValues(model) {
+    const apiKey = typeof model.apiKey === 'string' ? model.apiKey : '';
+    const reasoningEnabled = model.supportsReasoning === true
+      || (model.supportsReasoning === undefined && !!model.reasoning && typeof model.reasoning === 'object');
+    const r = (model.reasoning && typeof model.reasoning === 'object') ? model.reasoning : {};
     $('f-model-id').value = model.id || '';
     $('f-name').value = model.name || '';
     $('f-url').value = model.url || '';
-    $('f-api-key').value = model.apiKey || '';
-    $('f-no-auth').checked = !model.apiKey;
+    $('f-api-key').value = apiKey;
+    $('f-no-auth').checked = !apiKey;
     $('f-tool-call').checked = !!model.supportsToolCall;
     $('f-images').checked = !!model.supportsImages;
-    $('f-reasoning').checked = !!model.supportsReasoning;
+    $('f-reasoning').checked = reasoningEnabled;
     $('f-custom-protocol').checked = !!model.useCustomProtocol;
-    $('f-only-reasoning').checked = !!model.onlyReasoning;
-    const r = (model.reasoning && typeof model.reasoning === 'object') ? model.reasoning : {};
+    $('f-only-reasoning').checked = reasoningEnabled && !!model.onlyReasoning;
     $('f-can-disable').checked = r.canDisableThinking !== false;
     const effort = r.defaultEffort || r.effort || '';
     $('f-default-effort').value = EFFORTS.includes(effort) ? effort : '';
@@ -699,7 +945,29 @@
     clearFetched();
     hideFormMessages();
     syncFormStates();
+  }
+
+  function fillForm(model) {
+    state.editingId = model.id;
+    $('editor-title').textContent = '编辑模型';
+    $('editor-subtitle').textContent = `正在编辑「${model.name || model.id}」· 保存后更新 models.json`;
+    $('cancel-edit-btn').classList.remove('hidden');
+    $('save-btn-text').textContent = '保存修改';
+    setFormValues(model);
     renderModels();
+  }
+
+  function fillFormFromPaste(model) {
+    resetForm();
+    state.editingId = null;
+    setFormValues(model);
+    $('f-default').checked = false;
+    $('editor-title').textContent = '添加自定义模型';
+    $('editor-subtitle').textContent = '来自粘贴 · 请确认模型 ID 与配置后保存';
+    $('cancel-edit-btn').classList.add('hidden');
+    $('save-btn-text').textContent = '保存模型';
+    renderModels();
+    scrollEditorIntoView();
   }
 
   function scrollEditorIntoView() {
@@ -1082,6 +1350,15 @@
         $('f-model-id').focus();
         return;
       }
+      if (action === 'clear-search') {
+        setSearch('');
+        $('model-search').focus();
+        return;
+      }
+      if (action === 'paste') {
+        openPasteDialog();
+        return;
+      }
       const card = btn.closest('.model-card');
       const id = card ? card.dataset.id : '';
       const models = (state.data && state.data.models) || [];
@@ -1094,10 +1371,25 @@
         await setDefault(id);
       } else if (action === 'test') {
         await testCard(model);
+      } else if (action === 'copy') {
+        await copyModel(model);
       } else if (action === 'delete') {
         openDeleteConfirm(model);
       }
     });
+
+    // 搜索 / 粘贴
+    const onSearchChange = (e) => {
+      state.search = e.target.value || '';
+      renderModels();
+    };
+    $('model-search').addEventListener('input', onSearchChange);
+    $('model-search').addEventListener('search', onSearchChange);
+    $('clear-model-search').addEventListener('click', () => {
+      setSearch('');
+      $('model-search').focus();
+    });
+    $('paste-model-btn').addEventListener('click', openPasteDialog);
 
     // 新建 / 取消 / 清空
     $('new-model-btn').addEventListener('click', () => {
@@ -1172,6 +1464,36 @@
 
     // 日志刷新
     $('refresh-logs-btn').addEventListener('click', () => loadLogs(false));
+
+    // 粘贴 / 复制 JSON 弹窗
+    $('paste-cancel').addEventListener('click', () => $('paste-dialog').close());
+    $('paste-apply').addEventListener('click', applyPasteDialog);
+    $('paste-text').addEventListener('input', hidePasteError);
+    $('paste-text').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        applyPasteDialog();
+      }
+    });
+    $('copy-dialog-close').addEventListener('click', () => $('copy-dialog').close());
+    $('copy-select-btn').addEventListener('click', () => {
+      const ta = $('copy-text');
+      ta.focus();
+      ta.select();
+      let ok = false;
+      try { ok = legacyCopyText(ta.value); } catch (err) { ok = false; }
+      if (ok) {
+        toast('已复制模型配置到剪贴板', 'success');
+      } else {
+        ta.focus();
+        ta.select();
+        toast('已全选文本，请按 Ctrl+C 复制', 'info');
+      }
+    });
+    ['paste-dialog', 'copy-dialog'].forEach((id) => {
+      const d = $(id);
+      d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+    });
 
     // 弹窗
     $('confirm-cancel').addEventListener('click', () => {

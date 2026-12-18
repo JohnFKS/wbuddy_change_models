@@ -187,6 +187,60 @@ code {
 .panel-sub { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
 .panel-sub code { font-size: 11px; }
 
+.panel-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+
+/* 模型搜索 */
+.model-search { margin: -4px 0 14px; }
+.search-input-wrap { position: relative; display: flex; align-items: center; }
+.search-icon {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  pointer-events: none;
+}
+input[type="search"]#model-search {
+  width: 100%;
+  height: 38px;
+  padding: 8px 38px 8px 35px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+input[type="search"]#model-search::-webkit-search-cancel-button,
+input[type="search"]#model-search::-webkit-search-decoration { -webkit-appearance: none; display: none; }
+input[type="search"]#model-search:hover { border-color: var(--line-strong); background: #fbfcfa; }
+input[type="search"]#model-search:focus { border-color: var(--accent); background: #ffffff; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.13); }
+.search-clear {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.search-clear:hover { background: var(--accent-soft); color: var(--accent-ink); }
+.search-clear .icon { width: 13px; height: 13px; }
+
 /* --------------------------------------------------------------------------
    Hero / 生效面板
    -------------------------------------------------------------------------- */
@@ -652,7 +706,8 @@ code {
 }
 .empty-illustration .icon { width: 28px; height: 28px; }
 .empty-state strong { font-size: 14.5px; }
-.empty-state p { margin: 5px 0 14px; font-size: 12.5px; color: var(--muted); max-width: 34ch; }
+.empty-state p { margin: 5px 0 14px; font-size: 12.5px; color: var(--muted); max-width: 34ch; overflow-wrap: anywhere; }
+.empty-actions { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; }
 
 .config-foot {
   display: flex;
@@ -1040,6 +1095,45 @@ select {
    弹窗 / Toast
    -------------------------------------------------------------------------- */
 
+.modal-wide { width: min(600px, calc(100vw - 32px)); }
+.modal-wide .modal-inner { padding-bottom: 16px; }
+.modal-wide .modal-actions { flex-wrap: wrap; }
+.json-textarea {
+  display: block;
+  width: 100%;
+  min-height: 180px;
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+  tab-size: 2;
+  white-space: pre;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.json-textarea::placeholder { color: #9aa9a0; }
+.json-textarea:hover { border-color: #b4c3b4; }
+.json-textarea:focus { border-color: var(--accent); background: #ffffff; box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.13); }
+.json-textarea[readonly] { background: var(--surface-soft); }
+.paste-error {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--red-soft);
+  border: 1px solid var(--red-line);
+  color: var(--red-ink);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.modal-body .hint { margin-top: 8px; }
+
 .modal {
   border: none;
   border-radius: 18px;
@@ -1130,7 +1224,7 @@ select {
    -------------------------------------------------------------------------- */
 
 @media (max-width: 1040px) {
-  .workspace { grid-template-columns: 1fr; }
+  .workspace { grid-template-columns: minmax(0, 1fr); }
   .editor-panel { position: static; }
 }
 
@@ -1163,6 +1257,11 @@ select {
   .service-info strong { font-size: 12px; }
   .panel { padding: 17px 15px; border-radius: 17px; }
   .panel-head h2 { font-size: 15.5px; }
+  .panel-head { flex-wrap: wrap; }
+  .panel-actions { gap: 6px; }
+  .panel-actions .btn { padding: 7px 10px; font-size: 12px; }
+  .model-search { margin-top: -2px; }
+  .json-textarea { min-height: 150px; font-size: 11.5px; }
   .grid-2, .token-grid { grid-template-columns: 1fr; gap: 0; }
   .grid-2 > .field, .token-grid > .field { margin-bottom: 12px; }
   .grid-2 > .field:last-child, .token-grid > .field:last-child { margin-bottom: 0; }
@@ -1170,7 +1269,10 @@ select {
   .cap-text small { white-space: normal; }
   .model-card { padding: 13px 13px 11px; }
   .model-card-actions .spacer { display: none; }
-  .model-card-actions { gap: 4px; }
+  .model-card-actions { gap: 4px; justify-content: space-between; }
+  .model-card-actions .btn-xs { padding: 5px 7px; }
+  .model-card-actions .btn-xs .icon { display: none; }
+  .model-card-actions .default-mark { padding-left: 2px; padding-right: 2px; }
   .log-line { grid-template-columns: 62px 12px minmax(0, 1fr); gap: 6px; padding: 5px 10px; }
   .toast-container { right: 12px; bottom: 12px; }
   .form-actions .btn-save { flex: 1 1 100%; }
