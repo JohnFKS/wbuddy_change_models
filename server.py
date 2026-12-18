@@ -6,6 +6,7 @@
 - 代理请求 OpenAI 兼容接口的 /models 获取模型列表
 - 测试模型连通性
 - 设置默认模型（isDefault）
+- 查看 / 删除 WorkBuddy 本地对话与项目（分组），删除前自动备份数据库
 - 查询 / 重启用户级 systemd 服务 workbuddy.service，并校验模型配置加载日志
 """
 
@@ -18,6 +19,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,30 @@ LAUNCH_FILE = CONFIG_DIR / "last-launch.json"
 
 FILE_LOCK = threading.RLock()
 RESTART_LOCK = threading.Lock()
+
+# WorkBuddy 本地数据库（对话 / 项目）与删除前自动备份
+DB_FILE = Path(os.environ.get("WORKBUDDY_DB_FILE", str(CONFIG_DIR / "workbuddy.db"))).expanduser()
+DB_BACKUP_DIR = Path(
+    os.environ.get("WORKBUDDY_DB_BACKUP_DIR", str(CONFIG_DIR / "db-backups"))
+).expanduser()
+DB_LOCK = threading.RLock()
+MAX_DB_BACKUPS = 10
+RUNNING_STATUSES = {
+    "pending", "waiting_permission", "waiting_question", "paused",
+    "working", "streaming", "planning", "running", "queued",
+}
+REQUIRED_DB_COLUMNS = {
+    "sessions": (
+        "id", "user_id", "title", "custom_title", "status", "transport",
+        "conversation_origin", "space_id", "project_id", "cwd", "unread",
+        "deleted_at", "created_at", "updated_at", "last_activity_at",
+    ),
+    "spaces": (
+        "id", "user_id", "name", "primary_folder_path", "create_folder_path",
+        "pinned", "sort_order", "status", "transport", "deleted_at",
+        "created_at", "updated_at",
+    ),
+}
 
 
 class ApiError(Exception):
@@ -851,6 +877,491 @@ def restart_service() -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# WorkBuddy 本地对话 / 项目管理
+# --------------------------------------------------------------------------- #
+
+def _db_text(value) -> str:
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
+def _db_ms(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def _is_active_marker(deleted_at) -> bool:
+    ms = _db_ms(deleted_at)
+    return ms is None or ms < 0
+
+
+def _workbuddy_connect() -> sqlite3.Connection:
+    if not DB_FILE.is_file():
+        raise ApiError(404, f"未找到 WorkBuddy 数据库：{DB_FILE}")
+    try:
+        con = sqlite3.connect(str(DB_FILE), timeout=5.0, isolation_level=None)
+    except sqlite3.Error as exc:
+        raise ApiError(503, f"无法打开 WorkBuddy 数据库：{exc}") from exc
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA busy_timeout = 5000")
+    except sqlite3.Error:
+        pass
+    return con
+
+
+def _workbuddy_assert_schema(con: sqlite3.Connection) -> None:
+    for table, columns in REQUIRED_DB_COLUMNS.items():
+        try:
+            rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise ApiError(500, f"无法读取 WorkBuddy 数据库结构：{exc}") from exc
+        if not rows:
+            raise ApiError(500, f"WorkBuddy 数据库结构不兼容：缺少 {table} 表")
+        have = {row["name"] for row in rows}
+        missing = [c for c in columns if c not in have]
+        if missing:
+            raise ApiError(500, f"WorkBuddy 数据库结构不兼容：{table} 缺少列 {', '.join(missing)}")
+
+
+def _workbuddy_backup_info(path: Path) -> dict:
+    try:
+        stat = path.stat()
+        size = stat.st_size
+        created = int(stat.st_mtime * 1000)
+    except OSError:
+        size = 0
+        created = None
+    return {
+        "name": path.name,
+        "path": str(path),
+        "size": size,
+        "createdAt": created,
+    }
+
+
+def _list_db_backups() -> list[Path]:
+    try:
+        if not DB_BACKUP_DIR.is_dir():
+            return []
+        files = [p for p in DB_BACKUP_DIR.glob("workbuddy-db-*.db") if p.is_file()]
+    except OSError:
+        return []
+
+    def sort_key(p: Path):
+        try:
+            return (p.stat().st_mtime_ns, p.name)
+        except OSError:
+            return (0, p.name)
+
+    files.sort(key=sort_key, reverse=True)
+    return files
+
+
+def _prune_db_backups() -> None:
+    for old in _list_db_backups()[MAX_DB_BACKUPS:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def _create_db_backup() -> dict:
+    """删除前用 SQLite 在线备份 API 生成一致性备份，权限 600，保留最近 MAX_DB_BACKUPS 份。"""
+    try:
+        os.makedirs(DB_BACKUP_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(DB_BACKUP_DIR, 0o700)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise ApiError(500, f"无法创建数据库备份目录 {DB_BACKUP_DIR}：{exc}") from exc
+
+    now = time.time()
+    stamp = datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S") + f"-{int(now * 1000) % 1000:03d}"
+    final_path = DB_BACKUP_DIR / f"workbuddy-db-{stamp}.db"
+    seq = 1
+    while final_path.exists():
+        seq += 1
+        final_path = DB_BACKUP_DIR / f"workbuddy-db-{stamp}-{seq}.db"
+
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".workbuddy-db-", suffix=".tmp", dir=str(DB_BACKUP_DIR))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        os.chmod(tmp_path, 0o600)
+        src = _workbuddy_connect()
+        try:
+            dst = sqlite3.connect(str(tmp_path), timeout=5.0)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, final_path)
+        tmp_path = None
+        try:
+            os.chmod(final_path, 0o600)
+        except OSError:
+            pass
+    except ApiError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise ApiError(500, f"删除前自动备份数据库失败，已取消删除：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    _prune_db_backups()
+    return _workbuddy_backup_info(final_path)
+
+
+def _validate_wb_id(value, label: str) -> str:
+    if not isinstance(value, str):
+        raise ApiError(400, f"缺少{label}")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ApiError(400, f"缺少{label}")
+    if len(cleaned) > 200:
+        raise ApiError(400, f"{label}过长")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ApiError(400, f"{label}包含非法字符")
+    return cleaned
+
+
+def workbuddy_state() -> dict:
+    backups = _list_db_backups()
+    state = {
+        "ok": True,
+        "available": False,
+        "dbPath": str(DB_FILE),
+        "backupDir": str(DB_BACKUP_DIR),
+        "maxBackups": MAX_DB_BACKUPS,
+        "backupCount": len(backups),
+        "latestBackup": _workbuddy_backup_info(backups[0]) if backups else None,
+        "conversations": [],
+        "spaces": [],
+        "counts": {
+            "conversations": 0,
+            "localConversations": 0,
+            "cloudConversations": 0,
+            "spaces": 0,
+        },
+        "now": iso_now(),
+    }
+    if not DB_FILE.is_file():
+        state["error"] = f"未找到 WorkBuddy 数据库：{DB_FILE}"
+        return state
+
+    con = _workbuddy_connect()
+    try:
+        _workbuddy_assert_schema(con)
+        try:
+            space_rows = con.execute(
+                """
+                SELECT s.id, s.user_id, s.name, s.primary_folder_path, s.create_folder_path,
+                       s.pinned, s.sort_order, s.status, s.transport, s.source_kind,
+                       s.deleted_at, s.created_at, s.updated_at,
+                       (SELECT COUNT(*) FROM sessions x
+                         WHERE x.space_id = s.id
+                           AND x.user_id = s.user_id
+                           AND x.transport = 'local'
+                           AND (x.deleted_at IS NULL OR x.deleted_at < 0)) AS conversation_count
+                FROM spaces s
+                WHERE s.transport = 'local'
+                  AND s.status = 'active'
+                  AND (s.deleted_at IS NULL OR s.deleted_at < 0)
+                ORDER BY CASE WHEN s.sort_order IS NULL THEN 1 ELSE 0 END, s.sort_order ASC, s.id ASC
+                """
+            ).fetchall()
+            session_rows = con.execute(
+                """
+                SELECT id, title, custom_title, status, transport, conversation_origin,
+                       visibility, space_id, project_id, cwd, unread, deleted_at,
+                       created_at, updated_at, last_activity_at
+                FROM sessions
+                WHERE deleted_at IS NULL OR deleted_at < 0
+                ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC, id ASC
+                """
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise ApiError(500, f"读取 WorkBuddy 数据库失败：{exc}") from exc
+    finally:
+        con.close()
+
+    spaces = []
+    space_names: dict[str, str] = {}
+    for row in space_rows:
+        space_id = _db_text(row["id"])
+        name = _db_text(row["name"])
+        folder = _db_text(row["create_folder_path"]) or _db_text(row["primary_folder_path"])
+        space = {
+            "id": space_id,
+            "name": name,
+            "folderPath": folder,
+            "createFolderPath": _db_text(row["create_folder_path"]),
+            "primaryFolderPath": _db_text(row["primary_folder_path"]),
+            "pinned": bool(row["pinned"]),
+            "sortOrder": _db_ms(row["sort_order"]),
+            "status": _db_text(row["status"]),
+            "sourceKind": _db_text(row["source_kind"]),
+            "conversationCount": int(row["conversation_count"] or 0),
+            "createdAt": _db_ms(row["created_at"]),
+            "updatedAt": _db_ms(row["updated_at"]),
+            "deletable": True,
+        }
+        spaces.append(space)
+        if space_id and space_id not in space_names:
+            space_names[space_id] = name
+
+    conversations = []
+    for row in session_rows:
+        transport = (_db_text(row["transport"]).strip().lower() or "local")
+        is_local = transport == "local"
+        status = _db_text(row["status"]).strip()
+        running = is_local and status.lower() in RUNNING_STATUSES
+        title = _db_text(row["custom_title"]).strip() or _db_text(row["title"]).strip()
+        space_id = _db_text(row["space_id"]) or None
+        read_only_reason = None
+        if not is_local:
+            read_only_reason = "cloud"
+        elif running:
+            read_only_reason = "running"
+        conversations.append({
+            "id": _db_text(row["id"]),
+            "title": title,
+            "transport": transport,
+            "origin": _db_text(row["conversation_origin"]),
+            "visibility": _db_text(row["visibility"]),
+            "status": status,
+            "running": running,
+            "deletable": is_local and not running,
+            "readOnlyReason": read_only_reason,
+            "spaceId": space_id,
+            "spaceName": space_names.get(space_id) if space_id else None,
+            "projectId": _db_text(row["project_id"]) or None,
+            "cwd": _db_text(row["cwd"]),
+            "unread": bool(row["unread"]) if _db_ms(row["unread"]) is not None else False,
+            "createdAt": _db_ms(row["created_at"]),
+            "updatedAt": _db_ms(row["updated_at"]),
+            "lastActivityAt": _db_ms(row["last_activity_at"]),
+        })
+
+    local_count = sum(1 for c in conversations if c["transport"] == "local")
+    state.update({
+        "available": True,
+        "conversations": conversations,
+        "spaces": spaces,
+        "counts": {
+            "conversations": len(conversations),
+            "localConversations": local_count,
+            "cloudConversations": len(conversations) - local_count,
+            "spaces": len(spaces),
+        },
+    })
+    return state
+
+
+def delete_workbuddy_conversation(conversation_id: str) -> dict:
+    cid = _validate_wb_id(conversation_id, "对话 ID")
+    with DB_LOCK:
+        con = _workbuddy_connect()
+        try:
+            _workbuddy_assert_schema(con)
+            try:
+                row = con.execute(
+                    "SELECT id, title, custom_title, transport, status, deleted_at FROM sessions WHERE id = ?",
+                    (cid,),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise ApiError(500, f"读取对话失败：{exc}") from exc
+            if not row:
+                raise ApiError(404, "对话不存在或已被删除")
+            if (_db_text(row["transport"]).strip().lower() or "local") != "local":
+                raise ApiError(400, "云端对话保存在云端，本工具仅支持删除 WorkBuddy 本地对话")
+            if not _is_active_marker(row["deleted_at"]):
+                raise ApiError(404, "对话不存在或已被删除")
+            status = _db_text(row["status"]).strip().lower()
+            if status in RUNNING_STATUSES:
+                raise ApiError(409, "该对话当前处于运行中状态，请先在 WorkBuddy 中停止后再删除")
+            title = _db_text(row["custom_title"]).strip() or _db_text(row["title"]).strip()
+            backup = _create_db_backup()
+            now = int(time.time() * 1000)
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                cur = con.execute(
+                    """
+                    UPDATE sessions
+                    SET deleted_at = ?, updated_at = ?, unread = 0
+                    WHERE id = ? AND transport = 'local'
+                      AND (deleted_at IS NULL OR deleted_at < 0)
+                    """,
+                    (now, now, cid),
+                )
+                if cur.rowcount != 1:
+                    con.execute("ROLLBACK")
+                    raise ApiError(409, "对话状态已变化，删除未完成，请刷新后重试")
+                con.execute("COMMIT")
+            except ApiError:
+                raise
+            except sqlite3.OperationalError as exc:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ApiError(503, f"写入 WorkBuddy 数据库失败（可能正被占用，请稍后重试）：{exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ApiError(500, f"写入 WorkBuddy 数据库失败：{exc}") from exc
+        finally:
+            con.close()
+
+    state = workbuddy_state()
+    state["deleted"] = {"id": cid, "title": title}
+    state["backup"] = backup
+    return state
+
+
+def delete_workbuddy_space(space_id: str, delete_conversations: bool) -> dict:
+    sid = _validate_wb_id(space_id, "项目 ID")
+    if not isinstance(delete_conversations, bool):
+        raise ApiError(400, "deleteConversations 必须为布尔值")
+    with DB_LOCK:
+        con = _workbuddy_connect()
+        try:
+            _workbuddy_assert_schema(con)
+            try:
+                space = con.execute(
+                    """
+                    SELECT id, user_id, name, transport, status, deleted_at,
+                           create_folder_path, primary_folder_path
+                    FROM spaces WHERE id = ?
+                    """,
+                    (sid,),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise ApiError(500, f"读取项目失败：{exc}") from exc
+            if not space:
+                raise ApiError(404, "项目不存在或已被删除")
+            if (_db_text(space["transport"]).strip().lower() or "local") != "local":
+                raise ApiError(400, "本工具仅支持删除 WorkBuddy 本地项目")
+            if not _is_active_marker(space["deleted_at"]) or _db_text(space["status"]) != "active":
+                raise ApiError(404, "项目不存在或已被删除")
+            user_id = _db_text(space["user_id"])
+            try:
+                session_rows = con.execute(
+                    """
+                    SELECT id, title, status FROM sessions
+                    WHERE space_id = ? AND user_id = ? AND transport = 'local'
+                      AND (deleted_at IS NULL OR deleted_at < 0)
+                    """,
+                    (sid, user_id),
+                ).fetchall()
+            except sqlite3.DatabaseError as exc:
+                raise ApiError(500, f"读取项目下的对话失败：{exc}") from exc
+            if delete_conversations:
+                running = [
+                    r for r in session_rows
+                    if _db_text(r["status"]).strip().lower() in RUNNING_STATUSES
+                ]
+                if running:
+                    raise ApiError(
+                        409,
+                        f"该项目下有 {len(running)} 条对话正在运行，请先在 WorkBuddy 中停止后再删除",
+                    )
+            backup = _create_db_backup()
+            now = int(time.time() * 1000)
+            selected_ids = [_db_text(r["id"]) for r in session_rows]
+            deleted_count = 0
+            unbound_count = 0
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                cur = con.execute(
+                    """
+                    UPDATE spaces SET deleted_at = ?, updated_at = ?
+                    WHERE id = ? AND user_id = ? AND transport = 'local'
+                      AND status = 'active'
+                      AND (deleted_at IS NULL OR deleted_at < 0)
+                    """,
+                    (now, now, sid, user_id),
+                )
+                if cur.rowcount != 1:
+                    con.execute("ROLLBACK")
+                    raise ApiError(409, "项目状态已变化，删除未完成，请刷新后重试")
+                if delete_conversations:
+                    cur2 = con.execute(
+                        """
+                        UPDATE sessions
+                        SET deleted_at = ?, updated_at = ?, unread = 0
+                        WHERE space_id = ? AND user_id = ? AND transport = 'local'
+                          AND (deleted_at IS NULL OR deleted_at < 0)
+                        """,
+                        (now, now, sid, user_id),
+                    )
+                    deleted_count = max(0, int(cur2.rowcount))
+                else:
+                    cur2 = con.execute(
+                        """
+                        UPDATE sessions
+                        SET space_id = NULL, updated_at = ?
+                        WHERE space_id = ? AND user_id = ? AND transport = 'local'
+                          AND (deleted_at IS NULL OR deleted_at < 0)
+                        """,
+                        (now, sid, user_id),
+                    )
+                    unbound_count = max(0, int(cur2.rowcount))
+                con.execute("COMMIT")
+            except ApiError:
+                raise
+            except sqlite3.OperationalError as exc:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ApiError(503, f"写入 WorkBuddy 数据库失败（可能正被占用，请稍后重试）：{exc}") from exc
+            except sqlite3.DatabaseError as exc:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ApiError(500, f"写入 WorkBuddy 数据库失败：{exc}") from exc
+            folder_path = _db_text(space["create_folder_path"]) or _db_text(space["primary_folder_path"])
+            space_name = _db_text(space["name"])
+        finally:
+            con.close()
+
+    state = workbuddy_state()
+    state["deleted"] = {
+        "id": sid,
+        "name": space_name,
+        "deleteConversations": delete_conversations,
+        "deletedConversationIds": selected_ids if delete_conversations else [],
+        "deletedConversationCount": deleted_count,
+        "unboundConversationCount": unbound_count,
+        "folderPath": folder_path,
+        "folderKept": True,
+    }
+    state["backup"] = backup
+    return state
+
+
+# --------------------------------------------------------------------------- #
 # 状态汇总
 # --------------------------------------------------------------------------- #
 
@@ -1002,6 +1513,8 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError:
                         pass
                     self._send_json(200, {"ok": True, "logs": recent_logs(limit), "logPath": str(LOG_FILE)})
+                elif path == "/api/workbuddy":
+                    self._send_json(200, workbuddy_state())
                 elif path == "/api/health":
                     self._send_json(200, {"ok": True, "now": iso_now()})
                 elif path == "/favicon.ico":
@@ -1044,6 +1557,19 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "缺少 model 字段")
                     result = test_remote_model(payload)
                     self._send_json(200, result)
+                elif path == "/api/workbuddy/conversations/delete":
+                    conv_id = body.get("id")
+                    if not isinstance(conv_id, str) or not conv_id.strip():
+                        raise ApiError(400, "缺少要删除的对话 ID")
+                    self._send_json(200, delete_workbuddy_conversation(conv_id))
+                elif path == "/api/workbuddy/spaces/delete":
+                    space_id = body.get("id")
+                    if not isinstance(space_id, str) or not space_id.strip():
+                        raise ApiError(400, "缺少要删除的项目 ID")
+                    delete_convs = body.get("deleteConversations", False)
+                    if not isinstance(delete_convs, bool):
+                        raise ApiError(400, "deleteConversations 必须为布尔值")
+                    self._send_json(200, delete_workbuddy_space(space_id, delete_convs))
                 elif path == "/api/service/restart":
                     result = restart_service()
                     self._send_json(200, result)

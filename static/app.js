@@ -20,6 +20,11 @@
     logTimer: null,
     confirmCallback: null,
     search: '',
+    wb: null,
+    wbLoading: false,
+    wbBusy: null,
+    wbConvSearch: '',
+    wbSpaceSearch: '',
   };
 
   // ------------------------------------------------------------------ //
@@ -1294,6 +1299,390 @@
   }
 
   // ------------------------------------------------------------------ //
+  // WorkBuddy 对话与项目
+  // ------------------------------------------------------------------ //
+
+  const WB_STATUS_LABELS = {
+    active: '活跃',
+    completed: '已完成',
+    error: '出错',
+    failed: '失败',
+    terminated: '已终止',
+    pending: '等待中',
+    paused: '已暂停',
+    working: '运行中',
+    streaming: '运行中',
+    planning: '规划中',
+  };
+
+  function formatWbTime(ms) {
+    const num = Number(ms);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const date = new Date(num);
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    const now = new Date();
+    const year = date.getFullYear() === now.getFullYear() ? '' : `${date.getFullYear()}-`;
+    return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function filterWbItems(items, query, getFields) {
+    const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return items;
+    return items.filter((item) => {
+      const haystack = getFields(item)
+        .filter((v) => v != null && v !== '')
+        .join(' ')
+        .toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }
+
+  function setWbNotice(kind, message) {
+    const el = $('wb-notice');
+    if (!el) return;
+    if (!message) {
+      el.className = 'wb-notice hidden';
+      el.innerHTML = '';
+      return;
+    }
+    el.className = `wb-notice${kind === 'error' ? ' error' : kind === 'warn' ? ' warn' : ''}`;
+    el.innerHTML = `${icon(kind === 'info' ? 'info' : 'alert')}<div>${esc(message)}</div>`;
+  }
+
+  function applyWbState(data) {
+    state.wb = data || null;
+    const dbPath = (data && data.dbPath) || '';
+    const dbEl = $('wb-db-path');
+    if (dbEl) {
+      dbEl.textContent = dbPath ? shortHomePath(dbPath) : '—';
+      dbEl.title = dbPath;
+    }
+    const backupNote = $('wb-backup-note');
+    if (backupNote) {
+      const max = (data && data.maxBackups) || 10;
+      if (data && data.latestBackup) {
+        backupNote.textContent = `最近备份 ${data.latestBackup.name} · 保留 ${data.backupCount || 0}/${max} 份`;
+      } else {
+        backupNote.textContent = `删除前自动备份 · 保留最近 ${max} 份`;
+      }
+      backupNote.title = (data && data.backupDir) || '';
+    }
+    if (data && data.available === false) {
+      setWbNotice('error', data.error || '未找到 WorkBuddy 数据库');
+    } else if (data && data.error) {
+      setWbNotice('warn', data.error);
+    } else {
+      setWbNotice('', '');
+    }
+    renderWb();
+  }
+
+  function renderWb() {
+    renderWbConversations();
+    renderWbSpaces();
+  }
+
+  function renderWbConversations() {
+    const countEl = $('wb-conv-count');
+    const listEl = $('wb-conv-list');
+    const clearBtn = $('clear-wb-conv-search');
+    if (!countEl || !listEl) return;
+    const data = state.wb;
+    const query = state.wbConvSearch.trim();
+    if (clearBtn) clearBtn.classList.toggle('hidden', !query);
+    if (!data || !data.available) {
+      const msg = (data && data.error) || '未找到 WorkBuddy 数据库';
+      countEl.textContent = '—';
+      listEl.innerHTML = `<div class="wb-empty">${icon('alert')}<strong>无法读取对话</strong><p>${esc(msg)}</p>
+        <button type="button" class="btn btn-outline btn-sm" data-wb-action="refresh">${icon('refresh')}重试</button></div>`;
+      return;
+    }
+
+    const conversations = Array.isArray(data.conversations) ? data.conversations : [];
+    const visible = filterWbItems(conversations, query, (c) => [
+      c.title, c.id, c.spaceName, c.cwd, c.status, c.origin, c.transport, WB_STATUS_LABELS[c.status] || '',
+    ]);
+    const counts = data.counts || {};
+    const localCount = counts.localConversations != null
+      ? counts.localConversations
+      : conversations.filter((c) => c.transport === 'local').length;
+    const cloudCount = counts.cloudConversations != null
+      ? counts.cloudConversations
+      : conversations.length - localCount;
+    countEl.textContent = query
+      ? `显示 ${visible.length} / ${conversations.length} 条`
+      : `共 ${conversations.length} 条 · 本地 ${localCount} / 云端 ${cloudCount}`;
+
+    if (!conversations.length) {
+      listEl.innerHTML = `<div class="wb-empty">${icon('chat')}<strong>还没有对话</strong><p>WorkBuddy 中新建的本地对话会显示在这里。</p></div>`;
+      return;
+    }
+    if (!visible.length) {
+      listEl.innerHTML = `<div class="wb-empty">${icon('search')}<strong>没有找到匹配的对话</strong><p>没有标题、ID、项目或目录包含「${esc(query)}」的对话。</p>
+        <button type="button" class="btn btn-outline btn-sm" data-wb-action="clear-conv-search">${icon('x')}清空搜索</button></div>`;
+      return;
+    }
+
+    listEl.innerHTML = visible.map((c) => {
+      const isLocal = c.transport === 'local';
+      const title = c.title || '未命名对话';
+      const statusLabel = WB_STATUS_LABELS[c.status] || c.status || '';
+      const time = formatWbTime(c.lastActivityAt || c.updatedAt || c.createdAt);
+      const isBusy = !!(state.wbBusy && state.wbBusy.kind === 'conv' && state.wbBusy.id === c.id);
+      const disabled = state.wbBusy ? ' disabled' : '';
+      let actionHtml;
+      if (c.deletable) {
+        actionHtml = `<button type="button" class="btn btn-xs btn-danger-ghost wb-del-btn" data-wb-action="delete-conv" data-id="${esc(c.id)}"${disabled}>${icon('trash')}${isBusy ? '删除中…' : '删除'}</button>`;
+      } else {
+        const reason = c.readOnlyReason === 'running'
+          ? '运行中，请先停止'
+          : c.readOnlyReason === 'cloud'
+            ? '云端对话由云端保存，仅展示'
+            : '只读';
+        const label = c.readOnlyReason === 'running' ? '运行中只读' : c.readOnlyReason === 'cloud' ? '云端只读' : '只读';
+        actionHtml = `<span class="wb-readonly" title="${esc(reason)}">${icon('shield')}${label}</span>`;
+      }
+      const tags = [
+        c.running ? '<span class="wb-tag running">运行中</span>' : '',
+        !isLocal ? '<span class="wb-tag cloud">云端</span>' : '',
+        c.unread ? '<span class="wb-tag unread">未读</span>' : '',
+      ].join('');
+      const metaParts = [];
+      if (statusLabel) metaParts.push(`<span>${esc(statusLabel)}</span>`);
+      if (c.spaceName) metaParts.push(`<span title="所属项目：${esc(c.spaceName)}">${icon('folder')}<span class="wb-meta-text">${esc(c.spaceName)}</span></span>`);
+      if (c.cwd) metaParts.push(`<span title="${esc(c.cwd)}">${icon('folder')}<span class="wb-path">${esc(shortHomePath(c.cwd))}</span></span>`);
+      if (time) metaParts.push(`<span>${icon('clock')}<span>${esc(time)}</span></span>`);
+      return `<article class="wb-item${c.deletable ? '' : ' is-readonly'}" data-conv-id="${esc(c.id)}">
+        <div class="wb-item-icon${isLocal ? '' : ' cloud'}">${icon(isLocal ? 'chat' : 'cloud')}</div>
+        <div class="wb-item-main">
+          <div class="wb-item-title-row">
+            <span class="wb-item-title" title="${esc(title)}">${esc(title)}</span>
+            ${tags}
+          </div>
+          <div class="wb-item-meta">${metaParts.join('')}</div>
+          <code class="wb-item-id" title="${esc(c.id)}">${esc(c.id)}</code>
+        </div>
+        <div class="wb-item-actions">${actionHtml}</div>
+      </article>`;
+    }).join('');
+  }
+
+  function renderWbSpaces() {
+    const countEl = $('wb-space-count');
+    const listEl = $('wb-space-list');
+    const clearBtn = $('clear-wb-space-search');
+    if (!countEl || !listEl) return;
+    const data = state.wb;
+    const query = state.wbSpaceSearch.trim();
+    if (clearBtn) clearBtn.classList.toggle('hidden', !query);
+    if (!data || !data.available) {
+      const msg = (data && data.error) || '未找到 WorkBuddy 数据库';
+      countEl.textContent = '—';
+      listEl.innerHTML = `<div class="wb-empty">${icon('alert')}<strong>无法读取项目</strong><p>${esc(msg)}</p>
+        <button type="button" class="btn btn-outline btn-sm" data-wb-action="refresh">${icon('refresh')}重试</button></div>`;
+      return;
+    }
+
+    const spaces = Array.isArray(data.spaces) ? data.spaces : [];
+    const visible = filterWbItems(spaces, query, (s) => [
+      s.name, s.id, s.folderPath, s.createFolderPath, s.primaryFolderPath,
+    ]);
+    countEl.textContent = query
+      ? `显示 ${visible.length} / ${spaces.length} 个`
+      : `共 ${spaces.length} 个`;
+
+    if (!spaces.length) {
+      listEl.innerHTML = `<div class="wb-empty">${icon('folder')}<strong>还没有项目</strong><p>WorkBuddy 中创建的项目 / 分组会显示在这里。</p></div>`;
+      return;
+    }
+    if (!visible.length) {
+      listEl.innerHTML = `<div class="wb-empty">${icon('search')}<strong>没有找到匹配的项目</strong><p>没有名称、ID 或目录包含「${esc(query)}」的项目。</p>
+        <button type="button" class="btn btn-outline btn-sm" data-wb-action="clear-space-search">${icon('x')}清空搜索</button></div>`;
+      return;
+    }
+
+    listEl.innerHTML = visible.map((s) => {
+      const name = s.name || '未命名项目';
+      const folder = s.folderPath || s.createFolderPath || s.primaryFolderPath || '';
+      const count = Number(s.conversationCount) || 0;
+      const isBusy = !!(state.wbBusy && state.wbBusy.kind === 'space' && state.wbBusy.id === s.id);
+      const disabled = state.wbBusy ? ' disabled' : '';
+      return `<article class="wb-item" data-space-id="${esc(s.id)}">
+        <div class="wb-item-icon folder">${icon('folder')}</div>
+        <div class="wb-item-main">
+          <div class="wb-item-title-row">
+            <span class="wb-item-title" title="${esc(name)}">${esc(name)}</span>
+            <span class="wb-tag count">${count} 条对话</span>
+            ${s.pinned ? '<span class="wb-tag pin">置顶</span>' : ''}
+          </div>
+          <div class="wb-item-meta">
+            ${folder
+              ? `<span title="${esc(folder)}">${icon('folder')}<span class="wb-path">${esc(shortHomePath(folder))}</span></span>`
+              : '<span>未设置目录</span>'}
+          </div>
+          <code class="wb-item-id" title="${esc(s.id)}">${esc(s.id)}</code>
+        </div>
+        <div class="wb-item-actions">
+          <button type="button" class="btn btn-xs btn-danger-ghost wb-del-btn" data-wb-action="delete-space" data-id="${esc(s.id)}"${disabled}>${icon('trash')}${isBusy ? '处理中…' : '删除'}</button>
+        </div>
+      </article>`;
+    }).join('');
+  }
+
+  async function loadWorkbuddy(silent) {
+    if (state.wbLoading) return;
+    state.wbLoading = true;
+    const btn = $('wb-refresh-btn');
+    if (btn) {
+      btn.disabled = true;
+      const svg = btn.querySelector('svg');
+      if (svg) svg.classList.add('spin');
+    }
+    try {
+      const data = await request('/api/workbuddy');
+      applyWbState(data);
+      if (!silent) {
+        if (data && data.available === false) {
+          toast(data.error || '未找到 WorkBuddy 数据库', 'error');
+        } else {
+          toast('已刷新 WorkBuddy 对话与项目', 'success');
+        }
+      }
+    } catch (err) {
+      if (!state.wb) {
+        $('wb-conv-count').textContent = '读取失败';
+        $('wb-space-count').textContent = '读取失败';
+        const fail = `<div class="wb-empty">${icon('alert')}<strong>无法读取 WorkBuddy 数据</strong><p>${esc(err.message)}</p>
+          <button type="button" class="btn btn-outline btn-sm" data-wb-action="refresh">${icon('refresh')}重试</button></div>`;
+        $('wb-conv-list').innerHTML = fail;
+        $('wb-space-list').innerHTML = fail;
+      }
+      setWbNotice('error', err.message);
+      if (!silent) toast(err.message, 'error');
+    } finally {
+      state.wbLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        const svg = btn.querySelector('svg');
+        if (svg) svg.classList.remove('spin');
+      }
+    }
+  }
+
+  function setWbConvSearch(value) {
+    state.wbConvSearch = String(value || '');
+    const input = $('wb-conv-search');
+    if (input && input.value !== state.wbConvSearch) input.value = state.wbConvSearch;
+    renderWbConversations();
+  }
+
+  function setWbSpaceSearch(value) {
+    state.wbSpaceSearch = String(value || '');
+    const input = $('wb-space-search');
+    if (input && input.value !== state.wbSpaceSearch) input.value = state.wbSpaceSearch;
+    renderWbSpaces();
+  }
+
+  function refreshWbAfterError(err) {
+    if (err && (err.status === 404 || err.status === 409)) loadWorkbuddy(true);
+  }
+
+  function openWbDeleteConvConfirm(conv) {
+    const title = conv.title || '未命名对话';
+    openConfirm({
+      title: '删除这个对话？',
+      tone: 'danger',
+      danger: true,
+      iconName: 'trash',
+      confirmLabel: '删除对话',
+      body: `<p>将从 WorkBuddy 的本地对话列表中删除 <strong>「${esc(title)}」</strong>（<code>${esc(conv.id)}</code>）。</p>
+        <ul>
+          <li>与 WorkBuddy 自带的“删除对话”一致，只做<strong>软删除</strong>（标记为已删除并从列表隐藏）。</li>
+          <li>删除前会自动备份数据库；<strong>不会删除</strong>磁盘上的聊天记录文件（<code>~/.workbuddy/projects/</code>）。</li>
+          <li>若 WorkBuddy 界面没有立即更新，请重启 WorkBuddy 或刷新界面。</li>
+        </ul>`,
+      onConfirm: async () => {
+        state.wbBusy = { kind: 'conv', id: conv.id };
+        renderWb();
+        try {
+          const data = await request('/api/workbuddy/conversations/delete', {
+            method: 'POST',
+            body: { id: conv.id },
+          });
+          state.wbBusy = null;
+          applyWbState(data);
+          const backupName = data.backup && data.backup.name;
+          toast(`已删除对话「${title}」${backupName ? `，数据库已备份为 ${backupName}` : ''}`, 'success');
+        } catch (err) {
+          state.wbBusy = null;
+          renderWb();
+          setWbNotice('error', err.message);
+          toast(err.message, 'error');
+          refreshWbAfterError(err);
+        }
+      },
+    });
+  }
+
+  function openWbDeleteSpaceConfirm(space) {
+    const name = space.name || '未命名项目';
+    const count = Number(space.conversationCount) || 0;
+    const folder = space.folderPath || '';
+    const checkHtml = count > 0 ? `
+      <label class="wb-confirm-check" for="wb-delete-convs">
+        <input type="checkbox" id="wb-delete-convs">
+        <span>
+          <strong>同时删除该分组下的所有对话（${count} 条）</strong>
+          <small>默认不勾选：只移除分组，这 ${count} 条对话会保留在“全部任务”中。勾选后将对这 ${count} 条对话做软删除（仍不删除磁盘上的聊天记录文件）；如有对话正在运行，请先在 WorkBuddy 中停止。</small>
+        </span>
+      </label>` : '';
+    openConfirm({
+      title: '移除这个项目（分组）？',
+      tone: 'danger',
+      danger: true,
+      iconName: 'trash',
+      confirmLabel: '移除项目',
+      body: `<p>将从 WorkBuddy 中移除项目 / 分组 <strong>「${esc(name)}」</strong>（<code>${esc(space.id)}</code>）。</p>
+        ${folder ? `<p style="margin-top:6px">项目目录：<code>${esc(shortHomePath(folder))}</code></p>` : ''}
+        <ul>
+          <li>与 WorkBuddy 自带的“移除分组”一致，只做<strong>软删除</strong>；<strong>不会删除</strong>磁盘上的项目文件夹。</li>
+          <li>删除前会自动备份数据库；若 WorkBuddy 界面没有立即更新，请重启 WorkBuddy 或刷新界面。</li>
+        </ul>
+        ${checkHtml}`,
+      onConfirm: async () => {
+        const chk = $('wb-delete-convs');
+        const deleteConversations = !!(chk && chk.checked);
+        state.wbBusy = { kind: 'space', id: space.id };
+        renderWb();
+        try {
+          const data = await request('/api/workbuddy/spaces/delete', {
+            method: 'POST',
+            body: { id: space.id, deleteConversations },
+          });
+          state.wbBusy = null;
+          applyWbState(data);
+          const d = data.deleted || {};
+          let detail = '';
+          if (d.deleteConversations) {
+            detail = `，同时删除 ${d.deletedConversationCount || 0} 条对话`;
+          } else if (d.unboundConversationCount) {
+            detail = `，保留并解绑 ${d.unboundConversationCount} 条对话`;
+          }
+          const backupName = data.backup && data.backup.name;
+          toast(`已移除项目「${name}」${detail}${backupName ? `，数据库已备份为 ${backupName}` : ''}`, 'success');
+        } catch (err) {
+          state.wbBusy = null;
+          renderWb();
+          setWbNotice('error', err.message);
+          toast(err.message, 'error');
+          refreshWbAfterError(err);
+        }
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------ //
   // 确认弹窗
   // ------------------------------------------------------------------ //
 
@@ -1465,6 +1854,66 @@
     // 日志刷新
     $('refresh-logs-btn').addEventListener('click', () => loadLogs(false));
 
+    // WorkBuddy 对话与项目
+    $('wb-refresh-btn').addEventListener('click', () => loadWorkbuddy(false));
+    $('wb-conv-search').addEventListener('input', (e) => {
+      state.wbConvSearch = e.target.value || '';
+      renderWbConversations();
+    });
+    $('wb-conv-search').addEventListener('search', (e) => {
+      state.wbConvSearch = e.target.value || '';
+      renderWbConversations();
+    });
+    $('clear-wb-conv-search').addEventListener('click', () => {
+      setWbConvSearch('');
+      $('wb-conv-search').focus();
+    });
+    $('wb-space-search').addEventListener('input', (e) => {
+      state.wbSpaceSearch = e.target.value || '';
+      renderWbSpaces();
+    });
+    $('wb-space-search').addEventListener('search', (e) => {
+      state.wbSpaceSearch = e.target.value || '';
+      renderWbSpaces();
+    });
+    $('clear-wb-space-search').addEventListener('click', () => {
+      setWbSpaceSearch('');
+      $('wb-space-search').focus();
+    });
+    $('wb-panel').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-wb-action]');
+      if (!btn || btn.disabled) return;
+      const action = btn.dataset.wbAction;
+      if (action === 'refresh') {
+        loadWorkbuddy(false);
+        return;
+      }
+      if (action === 'clear-conv-search') {
+        setWbConvSearch('');
+        $('wb-conv-search').focus();
+        return;
+      }
+      if (action === 'clear-space-search') {
+        setWbSpaceSearch('');
+        $('wb-space-search').focus();
+        return;
+      }
+      if (state.wbBusy || !state.wb) return;
+      const id = btn.dataset.id || '';
+      if (action === 'delete-conv') {
+        const conv = (state.wb.conversations || []).find((c) => c.id === id);
+        if (!conv) return;
+        if (!conv.deletable) {
+          toast('该对话为只读状态，无法删除', 'info');
+          return;
+        }
+        openWbDeleteConvConfirm(conv);
+      } else if (action === 'delete-space') {
+        const space = (state.wb.spaces || []).find((s) => s.id === id);
+        if (space) openWbDeleteSpaceConfirm(space);
+      }
+    });
+
     // 粘贴 / 复制 JSON 弹窗
     $('paste-cancel').addEventListener('click', () => $('paste-dialog').close());
     $('paste-apply').addEventListener('click', applyPasteDialog);
@@ -1541,6 +1990,7 @@
     }
 
     loadLogs(true);
+    loadWorkbuddy(true);
     renderRestartBox();
 
     // 每秒刷新运行时长

@@ -1,10 +1,11 @@
 # WorkBuddy 模型管家
 
-本机 WorkBuddy 自定义模型配置网页：填写大模型地址与 API Key、动态获取模型列表、选择模型、搜索模型、复制/粘贴模型配置、保存/删除/测试模型、设置默认模型，并可一键重启 `workbuddy.service` 让配置生效。
+本机 WorkBuddy 自定义模型配置网页：填写大模型地址与 API Key、动态获取模型列表、选择模型、搜索模型、复制/粘贴模型配置、保存/删除/测试模型、设置默认模型，查看并删除 WorkBuddy 本地对话与项目（分组，删除前自动备份数据库），并可一键重启 `workbuddy.service` 让配置生效。
 
 - 本机访问：<http://127.0.0.1:8787>
 - 局域网访问：`http://<本机局域网 IP>:8787`（默认监听 `0.0.0.0:8787`，本机 IP 可用 `hostname -I` 查看）
 - 直接读写 WorkBuddy 官方配置：`~/.workbuddy/models.json`（原子写入，自动备份为 `models.json.bak`，文件权限 600）
+- 管理 WorkBuddy 本地数据库：`~/.workbuddy/workbuddy.db` 中的对话与项目（软删除，自动备份到 `~/.workbuddy/db-backups/`，文件权限 600）
 - 重启通过用户级 systemd 执行：`systemctl --user restart workbuddy.service`，重启后自动校验 `~/.workbuddy/logs/main.log` 中的 `Loaded custom models config from user` 加载记录
 
 ## 模型列表搜索
@@ -27,6 +28,41 @@
 - 在 `127.0.0.1` / HTTPS 且已授权剪贴板读取时，打开“粘贴模型”弹窗会自动尝试读取剪贴板；局域网 HTTP 页面受浏览器安全限制无法自动读取，直接在文本框按 `Ctrl+V` 粘贴即可。
 - **注意**：复制的 JSON 含完整 API Key，请仅粘贴到可信的 WorkBuddy 模型管家页面，不要发到公开渠道。
 
+## WorkBuddy 对话与项目管理
+
+页面中部的“WorkBuddy 对话与项目”面板直接读取 `~/.workbuddy/workbuddy.db`（SQLite），无需关闭 WorkBuddy 即可管理：
+
+- **对话（最近任务）**：列出本地可见对话以及云端对话，支持按标题、ID、项目名或目录多关键词搜索。
+  - 本地对话可点击“删除”，语义与 WorkBuddy 自带的“删除对话”一致：**软删除**（写入正的 `deleted_at`、`updated_at` 并把 `unread` 清零），对话从 WorkBuddy 列表中隐藏。
+  - **云端对话**由云端保存，在本工具中仅只读展示（标记“云端只读”），不能通过本工具删除；正在运行中的本地对话同样显示“运行中只读”，需先在 WorkBuddy 中停止后再删除。
+  - 不会删除 `~/.workbuddy/projects/` 下的聊天记录文件。
+- **项目（分组 / 空间）**：列出本地活跃项目及其已绑定对话数量、对应磁盘目录，支持按名称、ID 或目录搜索。
+  - 点击“删除”默认**只移除分组**（软删除 `spaces` 记录）：项目下的对话会保留并解除绑定（`space_id` 置空），仍可在“全部任务”中查看。
+  - 确认弹窗中可勾选“同时删除该分组下的所有对话”（默认不勾选）：勾选后会对该分组下所有本地可见对话一并做软删除；若其中有对话正在运行，会提示先在 WorkBuddy 中停止。
+  - **不会删除磁盘上的项目文件夹**（例如 `~/WorkBuddy/<项目名>`），也不会修改 `workspaces` 表。
+- **自动备份**：每次删除前都会用 SQLite 在线备份 API 生成一份一致性快照，保存到 `~/.workbuddy/db-backups/workbuddy-db-<时间戳>.db`（目录权限 700、文件权限 600），自动保留最近 10 份；备份失败会取消本次删除。
+- **界面刷新**：删除后本页面会立即刷新；WorkBuddy 客户端如果正在运行且界面没有同步变化，重启 WorkBuddy 或刷新其界面即可看到结果（本工具不会自动重启 WorkBuddy，以免打断正在运行的任务）。
+
+### 从备份恢复数据库
+
+自动备份文件是完整的 SQLite 数据库副本。如需恢复某一份备份：
+
+```bash
+# 1. 先停止 WorkBuddy 本体（会中断正在运行的对话）
+systemctl --user stop workbuddy.service
+
+# 2. 保留当前数据库现场，然后替换为选定备份
+cp ~/.workbuddy/workbuddy.db ~/.workbuddy/workbuddy.db.before-restore
+cp ~/.workbuddy/db-backups/workbuddy-db-YYYYMMDD-HHMMSS-mmm.db ~/.workbuddy/workbuddy.db
+rm -f ~/.workbuddy/workbuddy.db-wal ~/.workbuddy/workbuddy.db-shm
+chmod 600 ~/.workbuddy/workbuddy.db
+
+# 3. 重新启动 WorkBuddy
+systemctl --user start workbuddy.service
+```
+
+> 恢复会覆盖备份时间点之后的全部本地对话/项目变更，请确认选定的是正确的时间点；恢复期间不要在网页上执行删除操作，操作前建议再复制一份 `workbuddy.db` 留底。也可以直接用 `ls -lt ~/.workbuddy/db-backups/` 查看可用备份。
+
 ## 局域网访问
 
 服务默认绑定 `0.0.0.0:8787`，同一局域网内的其他电脑可直接用浏览器打开 `http://<本机局域网IP>:8787`。
@@ -37,7 +73,7 @@
    - firewalld：`sudo firewall-cmd --permanent --add-port=8787/tcp && sudo firewall-cmd --reload`
 3. 如果只需本机访问，把 `workbuddy-model-manager.service` 中的 `--host 0.0.0.0` 改为 `--host 127.0.0.1`，然后 `systemctl --user daemon-reload && systemctl --user restart workbuddy-model-manager.service`。
 
-> **安全提示**：本服务没有登录鉴权，面向可信局域网提供便利管理。能访问该端口的设备都可以修改或删除模型配置、触发 WorkBuddy 重启，并且 `/api/state` 会返回 `models.json` 中保存的 API Key 原文（页面中脱敏显示，但接口响应包含原文）。请仅在可信局域网内使用，不要把 8787 端口映射到公网；在公共 Wi-Fi 下建议改回仅监听 `127.0.0.1` 或用防火墙限制来源 IP。服务端已对 `POST` 请求校验 `Content-Type: application/json` 与同源 `Origin`，用于降低跨站请求伪造风险。
+> **安全提示**：本服务没有登录鉴权，面向可信局域网提供便利管理。能访问该端口的设备都可以修改或删除模型配置、查看并删除 WorkBuddy 本地对话与项目（分组）、触发 WorkBuddy 重启，并且 `/api/state` 会返回 `models.json` 中保存的 API Key 原文（页面中脱敏显示，但接口响应包含原文）。请仅在可信局域网内使用，不要把 8787 端口映射到公网；在公共 Wi-Fi 下建议改回仅监听 `127.0.0.1` 或用防火墙限制来源 IP。服务端已对 `POST` 请求校验 `Content-Type: application/json` 与同源 `Origin`，用于降低跨站请求伪造风险，但这不是登录鉴权，不能替代网络隔离。
 
 ## 目录
 
@@ -137,6 +173,9 @@ systemctl --user status workbuddy.service --no-pager
 | GET | `/api/service/status` | 查询 `workbuddy.service` 状态 |
 | POST | `/api/service/restart` | 重启 `workbuddy.service` 并等待、校验配置加载日志 |
 | GET | `/api/logs?limit=40` | 最近与自定义模型加载相关的 `main.log` 日志 |
+| GET | `/api/workbuddy` | WorkBuddy 本地对话、项目（分组）列表与备份信息（云端对话只读展示） |
+| POST | `/api/workbuddy/conversations/delete` | 软删除本地对话 `{id}`，删除前自动备份数据库 |
+| POST | `/api/workbuddy/spaces/delete` | 移除本地项目/分组 `{id, deleteConversations}`；`deleteConversations` 默认 `false`（仅解绑对话），为 `true` 时同时软删除该分组下本地对话 |
 
 ## models.json 字段
 
@@ -159,4 +198,6 @@ systemctl --user status workbuddy.service --no-pager
 
 - `WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR`：覆盖 WorkBuddy 配置目录（默认 `~/.workbuddy`）
 - `WORKBUDDY_MODELS_FILE`：直接指定 `models.json` 路径
+- `WORKBUDDY_DB_FILE`：覆盖对话/项目数据库路径（默认 `~/.workbuddy/workbuddy.db`；可指向临时副本用于测试）
+- `WORKBUDDY_DB_BACKUP_DIR`：覆盖删除前自动备份目录（默认 `~/.workbuddy/db-backups`）
 - `WBMM_HOST` / `WBMM_PORT`：后端监听地址与端口（默认 `0.0.0.0:8787`；仅本机使用可设为 `WBMM_HOST=127.0.0.1`）
