@@ -11,6 +11,8 @@
     data: null,
     editingId: null,
     fetched: [],
+    fetchedSelected: '',
+    fetchedSearch: '',
     cardTests: {},
     restarting: false,
     restartStage: 0,
@@ -155,6 +157,22 @@
     const input = $('model-search');
     if (input && input.value !== state.search) input.value = state.search;
     renderModels();
+  }
+
+  function filterFetchedModels(models, query) {
+    const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return models;
+    return models.filter((id) => {
+      const haystack = String(id || '').toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  }
+
+  function setFetchedSearch(value) {
+    state.fetchedSearch = String(value || '');
+    const input = $('fetched-search');
+    if (input && input.value !== state.fetchedSearch) input.value = state.fetchedSearch;
+    renderFetchedModels();
   }
 
   function makeUniqueModelId(baseId, models) {
@@ -872,9 +890,11 @@
 
   function clearFetched() {
     state.fetched = [];
-    const select = $('fetched-models');
-    select.innerHTML = '';
-    $('fetched-select-wrap').classList.add('hidden');
+    state.fetchedSelected = '';
+    state.fetchedSearch = '';
+    const search = $('fetched-search');
+    if (search) search.value = '';
+    renderFetchedModels();
     const status = $('fetch-status');
     status.textContent = '';
     status.className = 'fetch-status';
@@ -1122,9 +1142,53 @@
     }
   }
 
+  function renderFetchedModels() {
+    const models = state.fetched;
+    const select = $('fetched-models');
+    const searchWrap = $('fetched-search-wrap');
+    const searchInput = $('fetched-search');
+    const clearBtn = $('clear-fetched-search');
+    const selectWrap = $('fetched-select-wrap');
+    const info = $('fetched-search-info');
+    const query = state.fetchedSearch.trim();
+    const visible = filterFetchedModels(models, state.fetchedSearch);
+
+    if (searchInput.value !== state.fetchedSearch) searchInput.value = state.fetchedSearch;
+    searchWrap.classList.toggle('hidden', models.length <= 1);
+    clearBtn.classList.toggle('hidden', state.fetchedSearch.length === 0);
+    selectWrap.classList.toggle('hidden', models.length === 0);
+
+    if (!models.length) {
+      select.innerHTML = '';
+      select.disabled = false;
+      info.textContent = '';
+      info.classList.remove('empty');
+      return;
+    }
+
+    const placeholder = query
+      ? (visible.length ? `请选择模型（找到 ${visible.length} / ${models.length} 个）` : '没有找到匹配的模型')
+      : `请选择模型（共 ${models.length} 个）`;
+    select.innerHTML = `<option value="">${esc(placeholder)}</option>`
+      + visible.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
+    select.disabled = !!query && !visible.length;
+    select.value = state.fetchedSelected && visible.includes(state.fetchedSelected) ? state.fetchedSelected : '';
+
+    if (query) {
+      info.textContent = visible.length
+        ? `找到 ${visible.length} / ${models.length} 个模型`
+        : `没有模型 ID 匹配「${query}」，换个关键词试试`;
+      info.classList.toggle('empty', !visible.length);
+    } else {
+      info.textContent = '';
+      info.classList.remove('empty');
+    }
+  }
+
   function applyFetchedSelection() {
     const select = $('fetched-models');
     const v = select.value;
+    state.fetchedSelected = v;
     if (!v) return;
     $('f-model-id').value = v;
     setFieldInvalid('f-model-id', false);
@@ -1173,15 +1237,16 @@
       });
       const models = Array.isArray(res.models) ? res.models : [];
       state.fetched = models;
-      const select = $('fetched-models');
-      select.innerHTML = `<option value="">请选择模型（共 ${models.length} 个）</option>`
-        + models.map((id) => `<option value="${esc(id)}">${esc(id)}</option>`).join('');
-      $('fetched-select-wrap').classList.remove('hidden');
+      state.fetchedSelected = '';
+      state.fetchedSearch = '';
+      $('fetched-search').value = '';
+      renderFetchedModels();
       status.textContent = `已获取 ${models.length} 个模型`;
       status.className = 'fetch-status ok';
       status.title = `来源：${res.source || ''}`;
       if (models.length === 1) {
-        select.value = models[0];
+        state.fetchedSelected = models[0];
+        renderFetchedModels();
         applyFetchedSelection();
       } else if (!$('f-model-id').value.trim()) {
         $('f-model-id').focus();
@@ -1189,7 +1254,10 @@
       toast(`成功获取 ${models.length} 个模型`, 'success');
     } catch (err) {
       state.fetched = [];
-      $('fetched-select-wrap').classList.add('hidden');
+      state.fetchedSelected = '';
+      state.fetchedSearch = '';
+      $('fetched-search').value = '';
+      renderFetchedModels();
       status.textContent = err.message;
       status.className = 'fetch-status error';
       toast(err.message, 'error');
@@ -1850,6 +1918,13 @@
     // 获取模型列表
     $('fetch-models-btn').addEventListener('click', fetchModels);
     $('fetched-models').addEventListener('change', applyFetchedSelection);
+    const onFetchedSearch = (e) => setFetchedSearch(e.target.value || '');
+    $('fetched-search').addEventListener('input', onFetchedSearch);
+    $('fetched-search').addEventListener('search', onFetchedSearch);
+    $('clear-fetched-search').addEventListener('click', () => {
+      setFetchedSearch('');
+      $('fetched-search').focus();
+    });
 
     // 日志刷新
     $('refresh-logs-btn').addEventListener('click', () => loadLogs(false));

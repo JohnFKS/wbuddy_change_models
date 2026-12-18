@@ -219,11 +219,21 @@
                 <button type="button" id="fetch-models-btn" class="btn btn-outline">
                   <svg class="icon"><use href="#i-refresh"></use></svg><span id="fetch-btn-text">获取模型列表</span>
                 </button>
-                <div id="fetched-select-wrap" class="select-wrap hidden">
-                  <select id="fetched-models" aria-label="选择获取到的模型"></select>
+                <div id="fetched-search-wrap" class="fetched-search-wrap hidden">
+                  <div class="search-input-wrap">
+                    <svg class="icon search-icon"><use href="#i-search"></use></svg>
+                    <input type="search" id="fetched-search" class="search-input" placeholder="搜索获取到的模型…" autocomplete="off" spellcheck="false" aria-label="搜索获取到的模型">
+                    <button type="button" id="clear-fetched-search" class="search-clear hidden" title="清空搜索" aria-label="清空获取模型搜索">
+                      <svg class="icon xs"><use href="#i-x"></use></svg>
+                    </button>
+                  </div>
                 </div>
               </div>
-              <p class="hint">请求 <code>{接口根地址}/models</code>，选择后自动填入模型 ID</p>
+              <div id="fetched-select-wrap" class="fetched-select-wrap hidden">
+                <select id="fetched-models" aria-label="选择获取到的模型"></select>
+                <div id="fetched-search-info" class="fetched-search-info" aria-live="polite"></div>
+              </div>
+              <p class="hint">请求 <code>{接口根地址}/models</code>，可搜索并选择模型，选择后自动填入模型 ID</p>
             </div>
           </div>
 
